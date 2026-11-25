@@ -19,10 +19,13 @@
 # user's home, so the runner hands the rendered file to install-cortexcode.sh,
 # which finds the user(s), merges with their own hooks, and writes as the user
 # (see docs/deploy-cortexcode-runner.md).
+# AGENT=claude-cowork builds the Claude Cowork plugin ZIP instead of a config
+# file (also needs zip). Scope that to the one machine of the Claude organization
+# Owner who uploads the plugin, not the fleet. See docs/deploy-claude-cowork.md.
 set -eu
 
 # --- settings: edit these ---------------------------------------------------
-AGENT=cursor                                       # cursor | claude | codex | copilot | cortexcode
+AGENT=cursor                                       # cursor | claude | codex | copilot | cortexcode | claude-cowork
 REF=main                                           # pin to a reviewed tag/commit, e.g. v1.0.0
 EXTRA=                                              # extra render flags, e.g. --env ENDOR_AI_AUDIT_NO_BLOCKING=true
 DEST=                                              # override install path; empty = OS default (cortexcode: may be '~/...', quoted)
@@ -56,6 +59,9 @@ if [ -z "$DEST" ]; then
     copilot:Darwin|copilot:Linux) DEST="/etc/github-copilot/policy.d/endor.json" ;;
     # Per user: install-cortexcode.sh resolves ~/.snowflake/cortex/hooks.json.
     cortexcode:Darwin|cortexcode:Linux) ;;
+    # The Cowork plugin is uploaded to Claude, not read from disk: keep the ZIP
+    # beside the fetched repo.
+    claude-cowork:Darwin|claude-cowork:Linux) DEST="$(dirname "$REPO")/endor-cowork-governance.zip" ;;
     *) echo "runner.sh: set DEST for agent '$AGENT' on $os" >&2; exit 2 ;;
   esac
 fi
@@ -83,6 +89,28 @@ if [ "$AGENT" = cortexcode ]; then
   trap 'rm -rf "$work"' EXIT
   sh "$REPO/agent-governance/scripts/render.sh" --agent cortexcode $EXTRA -o "$work/hooks.json"
   sh "$REPO/agent-governance/scripts/install-cortexcode.sh" --users "$TARGET_USER" --dest "$DEST" "$work/hooks.json"
+  exit 0
+fi
+
+# The Cowork plugin: a ZIP differs on every build (timestamps), so compare the
+# plugin's files with the last build and replace the ZIP only when they changed.
+# The output says whether it needs uploading again. Both hold the key: owner-only.
+if [ "$AGENT" = claude-cowork ]; then
+  case "$DEST" in *.zip) ;; *) echo "runner.sh: DEST must end in .zip for claude-cowork: $DEST" >&2; exit 2 ;; esac
+  umask 077
+  BUILT="$(dirname "$REPO")/cowork-plugin"
+  rm -rf "$BUILT.new"
+  sh "$REPO/agent-governance/scripts/render.sh" --agent "$AGENT" $EXTRA -o "$BUILT.new"
+  if [ -f "$DEST" ] && [ -d "$BUILT" ] && diff -rq "$BUILT.new" "$BUILT" >/dev/null 2>&1; then
+    rm -rf "$BUILT.new"
+    echo "runner.sh: plugin unchanged, nothing to upload ($DEST)"
+  else
+    sh "$REPO/agent-governance/scripts/render.sh" --agent "$AGENT" $EXTRA -o "$DEST.new.zip"
+    mv "$DEST.new.zip" "$DEST"
+    rm -rf "$BUILT"
+    mv "$BUILT.new" "$BUILT"
+    echo "runner.sh: plugin changed - upload $DEST in Claude's Organization settings > Plugins & skills"
+  fi
   exit 0
 fi
 
