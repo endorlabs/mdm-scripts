@@ -768,6 +768,8 @@ chk "Linux without logind: utmp users" \
   "$(STUB_OS=Linux STUB_NO_LOGIND=1 inst --dry-run 2>/dev/null)" "dave $STUB_HOMES/dave/.snowflake/cortex/hooks.json"
 chk "TARGET_USER overrides detection" \
   "$(STUB_OS=Linux inst --dry-run --users "bob" 2>/dev/null)" "bob $STUB_HOMES/bob/.snowflake/cortex/hooks.json"
+# The literal ~/ is the point: the installer expands it for the target user.
+# shellcheck disable=SC2088
 chk "a ~/ DEST is the target user's home" \
   "$(STUB_OS=Linux inst --dry-run --users "bob" --dest '~/.cortex/hooks.json' 2>/dev/null)" "bob $STUB_HOMES/bob/.cortex/hooks.json"
 chk "an absolute DEST is used as is" \

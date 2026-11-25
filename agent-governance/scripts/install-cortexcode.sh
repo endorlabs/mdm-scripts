@@ -66,6 +66,8 @@ done
 [ -n "$rendered" ] || die "usage: install-cortexcode.sh [--users \"NAME ...\"] [--dest PATH] [--timeout SECS] [--dry-run] RENDERED"
 case "$timeout" in ''|0|*[!0-9]*) die "--timeout must be a positive number of seconds (got: $timeout)" ;; esac
 [ -f "$rendered" ] || die "no such file: $rendered"
+# A ~/ DEST stays literal here: it is expanded for each target user later.
+# shellcheck disable=SC2088
 case "$dest" in
   ''|/*|'~/'?*) ;;
   *) die "--dest must be absolute or start with ~/ (got: $dest)" ;;
