@@ -211,9 +211,9 @@ fi
 # block; the other agents have none, so a non-default URL is inlined here.
 if [ "$api_url" != "$DEFAULT_API_URL" ]; then
   case "$agent:$target_os" in
-    cursor:windows|codex:windows|copilot:windows)
+    cursor:windows|codex:windows|copilot:windows|cortexcode:windows)
       boot=$(printf '$env:ENDORCTL_DOWNLOAD_API = %s\n%s' "$(psq "$api_url")" "$boot") ;;
-    cursor:*|codex:*|copilot:*)
+    cursor:*|codex:*|copilot:*|cortexcode:*)
       boot=$(printf 'ENDORCTL_DOWNLOAD_API=%s\n%s' "$(sq "$api_url")" "$boot") ;;
   esac
 fi

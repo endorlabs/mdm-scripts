@@ -289,7 +289,7 @@ chk "a URL that is not https falls back to production" "$(hosts)" "api.endorlabs
 sec "render.sh hands a non-default API URL to the bootstrap"
 rr() { "$AG/scripts/render.sh" --api-key k --api-secret s --namespace ns -o - "$@" 2>/dev/null; }
 EU="https://api.eu.endorlabs.com"
-for a in cursor codex copilot; do
+for a in cursor codex copilot cortexcode; do
   # Cursor's file writes "/" as "\/" (see js_cursor), so undo that before matching.
   chk "$a: --api-url is written in front of the bootstrap" \
     "$(rr --agent $a --api-url $EU | sed 's:\\/:/:g' | grep -c "ENDORCTL_DOWNLOAD_API='$EU'")" "1"
