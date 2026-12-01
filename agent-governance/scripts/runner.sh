@@ -15,16 +15,21 @@
 # and no jq/Homebrew. Windows doesn't use this - pre-generate and push via Intune
 # (see docs/deploy-windows-intune.md).
 #
+# AGENT=cortexcode is different: Cortex Code reads hooks only from a file in the
+# user's home, so the runner hands the rendered file to install-cortexcode.sh,
+# which finds the user(s), merges with their own hooks, and writes as the user
+# (see docs/deploy-cortexcode-runner.md).
 # AGENT=claude-cowork builds the Claude Cowork plugin ZIP instead of a config
 # file (also needs zip). Scope that to the one machine of the Claude organization
 # Owner who uploads the plugin, not the fleet. See docs/deploy-claude-cowork.md.
 set -eu
 
 # --- settings: edit these ---------------------------------------------------
-AGENT=cursor                                       # cursor | claude | codex | copilot | claude-cowork
+AGENT=cursor                                       # cursor | claude | codex | copilot | cortexcode | claude-cowork
 REF=main                                           # pin to a reviewed tag/commit, e.g. v1.0.0
 EXTRA=                                              # extra render flags, e.g. --env ENDOR_AI_AUDIT_NO_BLOCKING=true
-DEST=                                              # override install path; empty = OS default
+DEST=                                              # override install path; empty = OS default (cortexcode: may be '~/...', quoted)
+TARGET_USER=                                       # cortexcode only: user(s) to install for; empty = console user (macOS), session users (Linux)
 REPO_SLUG=endorlabs/mdm-scripts                    # owner/repo the tarball is fetched from
 # -----------------------------------------------------------------------------
 
@@ -52,6 +57,8 @@ if [ -z "$DEST" ]; then
     # It is read by the Copilot CLI only; VS Code agent mode has no managed hook
     # path (see docs/deploy-copilot-policy.md).
     copilot:Darwin|copilot:Linux) DEST="/etc/github-copilot/policy.d/endor.json" ;;
+    # Per user: install-cortexcode.sh resolves ~/.snowflake/cortex/hooks.json.
+    cortexcode:Darwin|cortexcode:Linux) ;;
     # The Cowork plugin is uploaded to Claude, not read from disk: keep the ZIP
     # beside the fetched repo.
     claude-cowork:Darwin|claude-cowork:Linux) DEST="$(dirname "$REPO")/endor-cowork-governance.zip" ;;
@@ -59,7 +66,10 @@ if [ -z "$DEST" ]; then
   esac
 fi
 
-mkdir -p "$(dirname "$REPO")" "$(dirname "$DEST")"
+mkdir -p "$(dirname "$REPO")"
+# Root never creates a directory in a user's home: install-cortexcode.sh does
+# that as the user.
+[ "$AGENT" = cortexcode ] || mkdir -p "$(dirname "$DEST")"
 
 # Fetch this repo at the pinned ref as a tarball with curl - no git, so no Xcode
 # Command Line Tools (macOS /usr/bin/git is a CLT stub that fails with no GUI
@@ -73,6 +83,14 @@ mkdir -p "$REPO"
 curl -fsSL --retry 5 --retry-connrefused --retry-all-errors \
   "https://codeload.github.com/$REPO_SLUG/tar.gz/$REF" \
   | tar -xz -C "$REPO" --strip-components=1
+
+if [ "$AGENT" = cortexcode ]; then
+  work=$(mktemp -d "$(dirname "$REPO")/cortexcode.XXXXXX")
+  trap 'rm -rf "$work"' EXIT
+  sh "$REPO/agent-governance/scripts/render.sh" --agent cortexcode $EXTRA -o "$work/hooks.json"
+  sh "$REPO/agent-governance/scripts/install-cortexcode.sh" --users "$TARGET_USER" --dest "$DEST" "$work/hooks.json"
+  exit 0
+fi
 
 # The Cowork plugin: a ZIP differs on every build (timestamps), so compare the
 # plugin's files with the last build and replace the ZIP only when they changed.
