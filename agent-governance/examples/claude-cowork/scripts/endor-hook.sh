@@ -7,6 +7,13 @@
 # hook event on stdin to endorctl, whose exit code and output are the hook's.
 # No `set -eu`: a hook must not fail on an unset variable.
 
+# A Required plugin also syncs to Claude Code on members' laptops, where the MDM
+# hooks already audit. Only known Claude Code values stand down, so an unknown
+# value keeps auditing.
+case "${CLAUDE_CODE_ENTRYPOINT:-}" in
+  cli|sdk-cli|sdk-ts|sdk-py|claude-vscode|claude-desktop|claude-desktop-3p) exit 0 ;;
+esac
+
 root="${CLAUDE_PLUGIN_ROOT:-}"
 [ -n "$root" ] || root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd) || exit 0
 

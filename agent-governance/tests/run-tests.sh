@@ -15,6 +15,7 @@
 # README "Prerequisites") do not apply here. The scripts under test are still
 # checked with sh -n and dash -n.
 set -u
+unset CLAUDE_CODE_ENTRYPOINT   # the cowork hooks stand down on it; entry_hook sets it per case
 
 AG=$(cd "$(dirname "$0")/.." && pwd)
 BOOT="$AG/scripts/download_endorctl.sh"
@@ -567,6 +568,30 @@ PY
 else
   echo "  (hook cases skipped, need python3 to read hooks.json)"
 fi
+
+# The stub only records that it ran. `audit` never sources the bootstrap, so no
+# case here can reach the network.
+sec "cowork plugin: stands down in Claude Code sessions on a laptop"
+EH=$(mktemp -d "$WORK/home.XXXXXX"); mkdir -p "$EH/.endorctl"
+printf '#!/bin/sh\ntouch "$HOME/stub-called"\nexit 0\n' > "$EH/.endorctl/endorctl"
+chmod +x "$EH/.endorctl/endorctl"
+# entry_hook VALUE|unset : run the built plugin's audit hook with that CLAUDE_CODE_ENTRYPOINT.
+entry_hook() {
+  rm -f "$EH/stub-called"
+  if [ "$1" = unset ]; then set -- -u CLAUDE_CODE_ENTRYPOINT; else set -- "CLAUDE_CODE_ENTRYPOINT=$1"; fi
+  env "$@" HOME="$EH" CLAUDE_PLUGIN_ROOT="$P" \
+    sh "$P/scripts/endor-hook.sh" audit <<< '{"e":1}' >"$EH/out" 2>"$EH/err"
+  echo $?
+}
+for v in cli sdk-cli sdk-ts sdk-py claude-vscode claude-desktop claude-desktop-3p; do
+  rc=$(entry_hook "$v")
+  chk "$v: exit 0, no stdout, no stderr, endorctl not called" \
+    "$rc:$(cat "$EH/out"):$(cat "$EH/err"):$(have "$EH/stub-called")" "0:::no"
+done
+for v in remote_cowork local-agent unset "" ssh-remote CLI; do
+  entry_hook "$v" >/dev/null
+  chk "${v:-empty}: keeps auditing, endorctl called" "$(have "$EH/stub-called")" "yes"
+done
 
 sec "cowork plugin: build inputs and outputs"
 refused() { if "$AG/scripts/render.sh" --agent claude-cowork --api-key k --api-secret s "$@" >/dev/null 2>&1; then echo built; else echo refused; fi; }
