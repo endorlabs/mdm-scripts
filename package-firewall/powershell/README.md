@@ -10,6 +10,7 @@ Generates self-contained PowerShell scripts for IT admins to push via MDM (Intun
 powershell/
 ├── generate.ps1
 ├── lib/
+│   ├── attribution.ps1      ← the user attribution label, and the console user
 │   └── common.ps1
 ├── templates/
 │   ├── script-header.ps1    ← generated script preamble (user detection, arg parsing)
@@ -134,7 +135,7 @@ Each script in `out/<namespace>/` is **fully self-contained** — no external fi
 
 
 
-Upload the script file. Ensure it runs as **SYSTEM** — the script detects the logged-in console user internally via `explorer.exe` and writes config files to the correct user profile.
+Upload the script file. Ensure it runs as **SYSTEM** — the script detects the logged-in console user internally via `explorer.exe` and writes config files to the correct user profile. Windows setup's account (`defaultuser0`, during OOBE and Autopilot) doesn't count as a user, so a script that runs before anyone has signed in exits 1 without changing anything; run it again once the user has.
 
 Intune runs platform scripts in 32-bit PowerShell unless "Run script in 64 bit PowerShell Host" is set to Yes. The scripts work either way: `endor-vscode.ps1` finds the 64-bit VS Code install through `ProgramW6432` as well as `ProgramFiles`.
 
