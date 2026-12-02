@@ -16,8 +16,9 @@ Write-Host '[endor-maven] -- Maven ---------------------------------------------
 
 $mavenSettings = Join-Path $UserHome '.m2\settings.xml'
 
-# Warn if the admin already defines a mirror outside an Endor block -- ours is
-# placed first, but a mirror matching a repository id exactly still beats '*'.
+# Warn if the admin already defines a mirror outside an Endor block -- ours are
+# placed first (mirrorOf * and central), but a mirror naming any other
+# repository id exactly still wins for that repository.
 Test-XmlKeyConflict `
     -FilePath $mavenSettings `
     -Pattern  '<mirror>' `

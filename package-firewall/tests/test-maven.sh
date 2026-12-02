@@ -88,7 +88,7 @@ check "$f" corp-nexus
 idempotent "$f"
 remove "$f" >/dev/null; cmp "$f" "$f.orig"                    # back to the pre-Endor file
 
-echo "test: existing <servers> and corporate mirrorOf=* → ours first, warning, exact restore"
+echo "test: corporate mirrorOf=* and mirrorOf=central → ours lead both, warning, exact restore"
 new_fixture corpmirror <<'EOF2'
 <?xml version="1.0" encoding="UTF-8"?>
 <settings xmlns="http://maven.apache.org/SETTINGS/1.2.0">
@@ -100,6 +100,11 @@ new_fixture corpmirror <<'EOF2'
       <id>artifactory</id>
       <url>https://artifactory.example.com/maven</url>
       <mirrorOf>*</mirrorOf>
+    </mirror>
+    <mirror>
+      <id>central-proxy</id>
+      <url>https://nexus.example.com/central</url>
+      <mirrorOf>central</mirrorOf>
     </mirror>
   </mirrors>
 </settings>

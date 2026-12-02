@@ -37,8 +37,13 @@ function Assert-Settings {
     foreach ($k in $KeepServers) { Assert ($ids -contains $k) "lost server $k" }
     $mirrors = @($root.ChildNodes | Where-Object LocalName -eq 'mirrors' | ForEach-Object { $_.ChildNodes } |
         Where-Object LocalName -eq 'mirror')
-    Assert ($mirrors.Count -gt 0 -and $mirrors[0]['id'].InnerText -eq 'endor-firewall') 'endor-firewall is not the first mirror'
-    Assert ($mirrors[0]['url'].InnerText -eq $MirrorUrl) 'mirror url mismatch'
+    # Ours must lead: Maven takes the first exact-id match (central), then the
+    # first wildcard match (*), each in file order.
+    $ours = @(for ($i = 0; $i -lt $mirrors.Count; $i++) { if ($mirrors[$i]['id'].InnerText -eq 'endor-firewall') { $i } })
+    Assert ($ours.Count -gt 0 -and $ours[-1] -eq $ours.Count - 1) 'a user mirror precedes an endor-firewall mirror'
+    $of = @($ours | ForEach-Object { $mirrors[$_]['mirrorOf'].InnerText } | Sort-Object)
+    Assert (($of -join ',') -eq '*,central') "endor-firewall mirrorOf set: $of"
+    foreach ($i in $ours) { Assert ($mirrors[$i]['url'].InnerText -eq $MirrorUrl) 'mirror url mismatch' }
 }
 function Assert-Idempotent { param([string]$Path)
     $before = Get-Sha $Path
@@ -81,7 +86,7 @@ try {
     Invoke-Apply $f | Out-Null; Assert-Settings $f @('corp-nexus'); Assert-Idempotent $f
     Invoke-Remove $f | Out-Null; Assert-Restored $f
 
-    Write-Host 'test: corporate mirrorOf=* - ours first, warning, exact restore'
+    Write-Host 'test: corporate mirrorOf=* and mirrorOf=central - ours lead both, warning, exact restore'
     $f = New-Fixture 'corpmirror' @'
 <?xml version="1.0" encoding="UTF-8"?>
 <settings xmlns="http://maven.apache.org/SETTINGS/1.2.0">
@@ -90,6 +95,7 @@ try {
   </servers>
   <mirrors>
     <mirror><id>artifactory</id><url>https://artifactory.example.com/maven</url><mirrorOf>*</mirrorOf></mirror>
+    <mirror><id>central-proxy</id><url>https://nexus.example.com/central</url><mirrorOf>central</mirrorOf></mirror>
   </mirrors>
 </settings>
 '@
