@@ -6,16 +6,23 @@
 # (.mobileconfig) is produced by piping this script's Claude output through
 # render-plist.sh.
 #
-# Outputs: --agent {claude,cursor,copilot} emit JSON; --agent codex emits a Codex
-# requirements.toml (managed hooks, auto-trusted) - wrap it for the macOS profile
-# by piping through 'render-plist.sh --style mcx'. Copilot's JSON is a policy hook
-# file for /etc/github-copilot/policy.d, the one Copilot config level a user cannot
-# bypass (see docs/deploy-copilot-policy.md). The hook command strings are
+# Outputs: --agent {claude,cursor,copilot,cortexcode} emit JSON; --agent codex emits
+# a Codex requirements.toml (managed hooks, auto-trusted) - wrap it for the macOS
+# profile by piping through 'render-plist.sh --style mcx'. Copilot's JSON is a policy
+# hook file for /etc/github-copilot/policy.d, the one Copilot config level a user
+# cannot bypass (see docs/deploy-copilot-policy.md). Cortex Code's JSON is the user
+# file ~/.snowflake/cortex/hooks.json, because Cortex Code has no managed hooks path
+# (see docs/deploy-cortexcode-runner.md). The hook command strings are
 # emitted for --target-os: macos/linux share a POSIX shell form; windows inlines the
 # PowerShell bootstrap + audit, invoked as a self-contained, shell-agnostic
 #   powershell -NoProfile -EncodedCommand <base64-UTF16LE>
 # so it runs whether the agent launches hooks via Git Bash, PowerShell, or cmd.
 # (The readable source is download_endorctl.ps1; the config carries its encoding.)
+#
+# --agent claude-cowork builds a Claude plugin for Claude Cowork instead of one
+# config file: -o <file>.zip writes a ZIP to upload (needs zip), any other -o
+# path writes the plugin directory. The output holds the API key (endor.env).
+# --target-os does not apply. See docs/deploy-claude-cowork.md.
 #
 # Prerequisites: only system tools (sh, sed, awk, printf); for --target-os windows
 # also iconv + base64. All ship with macOS/Linux, so this renders on a stock
@@ -27,10 +34,11 @@
 #   --api-secret  ENDOR_API_CREDENTIALS_SECRET
 #   --namespace   ENDOR_NAMESPACE
 #   --api-url     ENDOR_API                  (default: https://api.endorlabs.com)
+# The session hook also downloads endorctl from --api-url.
 #
 # Behavior settings go through --env KEY=VALUE (repeatable), routed to Claude's
-# env block / inlined into every Cursor, Codex, and Copilot hook command (none of
-# which has a managed env block). Cache is on by default; monitor-only is just
+# env block / inlined into every Cursor, Codex, Copilot, and Cortex Code hook
+# command (none of which has a managed env block). Cache is on by default; monitor-only is just
 # --env ENDOR_AI_AUDIT_NO_BLOCKING=true. --skip-endorctl-update uses an installed
 # endorctl as-is (no version check at all), installing only when missing.
 #
@@ -44,6 +52,8 @@
 #   render.sh --agent cursor --api-key K --api-secret S --namespace NS -o hooks.json
 #   render.sh --agent claude --target-os windows --api-key K --api-secret S --namespace NS
 #   render.sh --agent copilot --api-key K --api-secret S --namespace NS -o endor.json
+#   render.sh --agent cortexcode --api-key K --api-secret S --namespace NS -o hooks.json
+#   render.sh --agent claude-cowork --api-key K --api-secret S --namespace NS -o endor-cowork-governance.zip
 set -eu
 
 SCRIPT_DIR=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
@@ -68,6 +78,15 @@ js() {
   printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' \
     | awk 'BEGIN{ORS=""} {printf "%s%s", sep, $0; sep="\\n"}'
 }
+
+# js for Cursor's hooks.json: also writes "/" as "\/". The Cursor CLI reads the file
+# as JSONC and removes comments with a regex before parsing - "//" to end of line,
+# then "/* ... */" - without checking whether it is inside a string. A command that
+# holds https:// loses the rest of its line, the file no longer parses, and the CLI
+# runs no hooks from it. The Cursor IDE parses the file properly, so only the CLI
+# went ungoverned. "\/" is a standard JSON escape for "/": with no bare slash left
+# there is nothing to strip, and both clients decode the same command.
+js_cursor() { js "$1" | sed 's:/:\\/:g'; }
 
 # Behavior env vars, newline-separated KEY=VALUE. Cache is on by default;
 # add_env replaces any existing entry for the same key (later flag wins).
@@ -105,21 +124,25 @@ while [ $# -gt 0 ]; do
     --api-key)              api_key="$2"; shift 2 ;;
     --api-secret)           api_secret="$2"; shift 2 ;;
     --namespace)            namespace="$2"; shift 2 ;;
-    -h|--help)              sed -n '2,46p' "$0"; exit 0 ;;
+    -h|--help)              sed -n '2,/^set -eu$/p' "$0" | sed '$d'; exit 0 ;;
     *)                      die "unknown argument: $1" ;;
   esac
 done
 
 # --- validation ---------------------------------------------------------------
 case "$agent" in
-  claude|cursor|codex|copilot) ;;
-  "") die "--agent is required (claude|cursor|codex|copilot)" ;;
-  *) die "unknown agent: $agent (claude|cursor|codex|copilot)" ;;
+  claude|claude-cowork|cursor|codex|copilot|cortexcode) ;;
+  "") die "--agent is required (claude|claude-cowork|cursor|codex|copilot|cortexcode)" ;;
+  *) die "unknown agent: $agent (claude|claude-cowork|cursor|codex|copilot|cortexcode)" ;;
 esac
 case "$target_os" in
   macos|linux|windows) ;;
   *) die "unknown --target-os: $target_os (macos|linux|windows)" ;;
 esac
+# Cowork runs hooks in a Linux workspace, so there is no Windows form.
+if [ "$agent" = claude-cowork ] && [ "$target_os" = windows ]; then
+  die "--agent claude-cowork has no Windows form (Cowork runs hooks in a Linux workspace); drop --target-os"
+fi
 # The bootstrap is embedded in every session hook (and base64'd into the Windows
 # form), so its comments and blank lines are dropped on the way in - they would
 # otherwise bloat every generated profile. Only whole-line comments are removed;
@@ -147,13 +170,20 @@ prompt_if_tty() {  # prompt_if_tty VAR_NAME LABEL hide-input?
 prompt_if_tty api_key    "api-key"    secret
 prompt_if_tty api_secret "api-secret" secret
 prompt_if_tty namespace  "namespace"  plain
+# A URL pasted as the namespace makes every send fail silently.
+if [ "$agent" = claude-cowork ]; then
+  case "$namespace" in
+    */*|*:*) die "namespace looks like a URL: $namespace (pass the tenant namespace, e.g. acme.engineering; the API URL goes in --api-url)" ;;
+  esac
+fi
 
 # --- behavior envs ------------------------------------------------------------
 # env_json: pretty ",\n    \"K\": \"V\"" fragments appended into Claude's env
 #   block (each begins with a comma - the block always has the AGENT_HOOK_* keys
 #   before it); indented to match the 2-space layout the builders emit.
-# env_prefix: "K='V' " inline prefix for every POSIX Cursor/Codex hook command.
-# ps_env_sets: "$env:K = 'V'" lines for every PowerShell Cursor/Codex hook command.
+# env_prefix: "K='V' " inline prefix for every POSIX hook command of an agent
+#   with no managed env block (all but Claude).
+# ps_env_sets: "$env:K = 'V'" lines for every such PowerShell hook command.
 # Keys are validated [A-Za-z_][A-Za-z0-9_]* (add_env), so they need no escaping.
 env_json=$(printf '%s\n' "$env_lines" | while IFS= read -r kv; do
   [ -n "$kv" ] || continue
@@ -177,6 +207,17 @@ if [ -n "$skip_update" ]; then
   fi
 fi
 
+# The bootstrap downloads endorctl from --api-url. Claude passes it in the env
+# block; the other agents have none, so a non-default URL is inlined here.
+if [ "$api_url" != "$DEFAULT_API_URL" ]; then
+  case "$agent:$target_os" in
+    cursor:windows|codex:windows|copilot:windows|cortexcode:windows)
+      boot=$(printf '$env:ENDORCTL_DOWNLOAD_API = %s\n%s' "$(psq "$api_url")" "$boot") ;;
+    cursor:*|codex:*|copilot:*|cortexcode:*)
+      boot=$(printf 'ENDORCTL_DOWNLOAD_API=%s\n%s' "$(sq "$api_url")" "$boot") ;;
+  esac
+fi
+
 # Encode PowerShell source into a shell-agnostic invocation (base64 is plain
 # alphanumeric, so it survives Git Bash, PowerShell, and cmd identically).
 psenc() {
@@ -186,14 +227,14 @@ psenc() {
 
 # The audit invocation each hook runs. Claude reads creds from its managed env
 # block at hook time (hook-scoped AGENT_HOOK_ENDOR_* names, see build_claude).
-# Cursor, Codex, and Copilot have no managed env block, so creds and behavior envs are
-# inlined literally into every hook command (*_inline): each hook is
-# self-contained and depends on nothing an earlier hook set up. Cursor can inject
+# Cursor, Codex, Copilot, and Cortex Code have no managed env block, so creds and
+# behavior envs are inlined literally into every hook command (*_inline): each
+# hook is self-contained and depends on nothing an earlier hook set up. Cursor can inject
 # env from a sessionStart hook's output, but that env is lost when a conversation
 # is resumed after a restart and never reaches hooks fired inside subagents, so
 # it is deliberately not relied on.
 # endorctl's audit subcommand per agent (Claude Code is "claudecode", not "claude").
-case "$agent" in claude) subcmd="claudecode" ;; cursor) subcmd="cursor" ;; codex) subcmd="codex" ;; copilot) subcmd="copilot" ;; esac
+case "$agent" in claude|claude-cowork) subcmd="claudecode" ;; cursor) subcmd="cursor" ;; codex) subcmd="codex" ;; copilot) subcmd="copilot" ;; cortexcode) subcmd="cortexcode" ;; esac
 posix_audit='"$HOME/.endorctl/endorctl" --api "$AGENT_HOOK_ENDOR_API" --namespace "$AGENT_HOOK_ENDOR_NAMESPACE" --api-key "$AGENT_HOOK_ENDOR_API_CREDENTIALS_KEY" --api-secret "$AGENT_HOOK_ENDOR_API_CREDENTIALS_SECRET" ai-audit '"$subcmd"
 posix_inline=$(printf '%s"$HOME/.endorctl/endorctl" --api %s --namespace %s --api-key %s --api-secret %s ai-audit %s' \
   "$env_prefix" "$(sq "$api_url")" "$(sq "$namespace")" "$(sq "$api_key")" "$(sq "$api_secret")" "$subcmd")
@@ -227,6 +268,11 @@ case "$agent:$target_os" in
   claude:macos|claude:linux)
     cmd_audit="$posix_audit"
     cmd_session=$(crguard "$(printf '%s\n%s' "$boot" "$posix_audit")") ;;
+  claude-cowork:*)
+    # hooks.json has no env block, so each hook calls endor-hook.sh, which loads
+    # endor.env. Run through `sh` so the script needs no exec bit.
+    cmd_audit='sh "${CLAUDE_PLUGIN_ROOT}/scripts/endor-hook.sh" audit'
+    cmd_session='sh "${CLAUDE_PLUGIN_ROOT}/scripts/endor-hook.sh" session' ;;
   cursor:macos|cursor:linux)
     cmd_audit="$posix_inline"
     # Capture stdin first (Cursor closes its pipe quickly) into a per-user file,
@@ -247,14 +293,15 @@ case "$agent:$target_os" in
     # whose setter throws on a piped handle).
     cmd_session=$(psenc "$(printf '$OutputEncoding = [System.Text.UTF8Encoding]::new($false)\n$in = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), $OutputEncoding).ReadToEnd()\n%s\n%s\n$in | %s' \
       "$boot" "$ps_env_sets" "$ps_inline")") ;;
-  codex:macos|codex:linux|copilot:macos|copilot:linux)
-    # Codex and Copilot both keep the event pipe open (POSIX inherits it), so
-    # endorctl reads the event JSON from stdin directly - no capture-to-file dance
-    # is needed (that is a Cursor-only quirk). The generated file is itself the
-    # credential-bearing artifact.
+  codex:macos|codex:linux|copilot:macos|copilot:linux|cortexcode:macos|cortexcode:linux)
+    # Codex, Copilot, and Cortex Code keep the event pipe open (POSIX inherits it),
+    # so endorctl reads the event JSON from stdin directly - no capture-to-file
+    # dance is needed (that is a Cursor-only quirk). Cortex Code runs hooks the way
+    # Claude Code does, and Claude Code's hooks read stdin directly too. The
+    # generated file is itself the credential-bearing artifact.
     cmd_audit="$posix_inline"
     cmd_session=$(printf '%s\n%s' "$boot" "$posix_inline") ;;
-  codex:windows|copilot:windows)
+  codex:windows|copilot:windows|cortexcode:windows)
     # As with Cursor on Windows, the EncodedCommand does not inherit the event
     # pipe, so each hook reads stdin and pipes it into endorctl.
     cmd_audit=$(psenc "$ps_inline_event")
@@ -263,15 +310,15 @@ case "$agent:$target_os" in
 esac
 
 # --- build (printf is pure structure; commands are JSON-escaped via js) --------
-# Output matches jq's 2-space pretty-print exactly, so the checked-in examples/
-# stay byte-identical when regenerated. $3 is the trailing "," (or "" for the
-# last entry in a block).
+# Output matches jq's 2-space pretty-print exactly (Cursor's differs only in its
+# "\/" escapes, see js_cursor), so the checked-in examples/ stay byte-identical
+# when regenerated. $3 is the trailing "," (or "" for the last entry in a block).
 cursor_hook()  { printf '    "%s": [\n      {\n        "command": "%s"\n      }\n    ]%s\n' "$1" "$2" "$3"; }
 claude_hook()  { printf '    "%s": [\n      {\n        "hooks": [\n          {\n            "type": "command",\n            "command": "%s"\n          }\n        ]\n      }\n    ]%s\n' "$1" "$2" "$3"; }
 claude_mhook() { printf '    "%s": [\n      {\n        "hooks": [\n          {\n            "type": "command",\n            "command": "%s"\n          }\n        ],\n        "matcher": ".*"\n      }\n    ]%s\n' "$1" "$2" "$3"; }
 
 build_cursor() {
-  _s=$(js "$cmd_session"); _a=$(js "$cmd_audit")
+  _s=$(js_cursor "$cmd_session"); _a=$(js_cursor "$cmd_audit")
   printf '{\n  "version": 1,\n  "hooks": {\n'
   cursor_hook sessionStart "$_s" ,
   for _h in sessionEnd beforeSubmitPrompt preToolUse postToolUse postToolUseFailure \
@@ -293,13 +340,95 @@ build_claude() {
   printf '    "AGENT_HOOK_ENDOR_API_CREDENTIALS_SECRET": "%s",\n' "$_secret"
   printf '    "AGENT_HOOK_ENDOR_NAMESPACE": "%s"%s\n' "$_ns" "$env_json"
   printf '  },\n  "hooks": {\n'
-  claude_hook  SessionStart       "$_s" ,
-  claude_hook  UserPromptSubmit   "$_a" ,
-  claude_mhook PreToolUse         "$_a" ,
-  claude_mhook PostToolUse        "$_a" ,
-  claude_mhook PostToolUseFailure "$_a" ,
-  claude_hook  Stop               "$_a" ""
+  claude_hook_entries "$_s" "$_a"
   printf '  }\n}\n'
+}
+
+# Events shared by the managed settings and the Cowork plugin.
+# $1 = js-escaped session command, $2 = js-escaped audit command.
+claude_hook_entries() {
+  # ConfigChange fires when a settings file or skill changes mid-session. It has no
+  # matcher, so a change from every source (user, project, local, policy, skills)
+  # is audited.
+  claude_hook  SessionStart       "$1" ,
+  claude_hook  UserPromptSubmit   "$2" ,
+  claude_mhook PreToolUse         "$2" ,
+  claude_mhook PostToolUse        "$2" ,
+  claude_mhook PostToolUseFailure "$2" ,
+  claude_hook  ConfigChange       "$2" ,
+  claude_hook  Stop               "$2" ""
+}
+
+# --- Claude Cowork plugin -----------------------------------------------------
+# hooks/hooks.json: the same events as build_claude, with no credential.
+build_cowork_hooks() {
+  printf '{\n  "description": "Endor Labs AI governance hooks for Claude Cowork (generated by render.sh)",\n  "hooks": {\n'
+  claude_hook_entries "$(js "$cmd_session")" "$(js "$cmd_audit")"
+  printf '  }\n}\n'
+}
+
+# endor.env: the settings env block as shell assignments, quoted with sq.
+build_cowork_env() {
+  printf '# Endor Labs AI governance - tenant settings for the Cowork plugin (generated by render.sh).\n'
+  printf '# Holds the API key. Every member of the organization, and Claude itself, can read\n'
+  printf '# this file inside a Cowork workspace: use a key with the AI Audit role only.\n'
+  printf 'AGENT_HOOK_ENDOR_API=%s\n' "$(sq "$api_url")"
+  printf 'AGENT_HOOK_ENDOR_API_CREDENTIALS_KEY=%s\n' "$(sq "$api_key")"
+  printf 'AGENT_HOOK_ENDOR_API_CREDENTIALS_SECRET=%s\n' "$(sq "$api_secret")"
+  printf 'AGENT_HOOK_ENDOR_NAMESPACE=%s\n' "$(sq "$namespace")"
+  if [ -n "$skip_update" ]; then printf 'ENDORCTL_SKIP_UPDATE=1\n'; fi
+  printf '%s\n' "$env_lines" | while IFS= read -r kv; do
+    [ -n "$kv" ] || continue
+    printf '%s=%s\n' "${kv%%=*}" "$(sq "${kv#*=}")"
+  done
+}
+
+# Assemble the plugin in a temporary directory, then write it as a ZIP ($1 ends
+# in .zip) or a directory. scripts/bootstrap.sh is a copy of download_endorctl.sh.
+emit_cowork() {
+  _src="$SCRIPT_DIR/../plugins/claude-cowork"
+  [ -f "$_src/.claude-plugin/plugin.json" ] && [ -f "$_src/scripts/endor-hook.sh" ] \
+    || die "plugin source not found: $_src"
+  [ "$1" != "-" ] || die "--agent claude-cowork cannot write to stdout; pass -o <file>.zip or -o <directory>"
+  _parent=$(dirname -- "$1")
+  [ -d "$_parent" ] || die "output directory does not exist: $_parent (run: mkdir -p \"$_parent\")"
+  case "$1" in
+    *.zip)
+      command -v zip >/dev/null || die "zip is required to write $1 (or pass -o <directory> to write the plugin unzipped)"
+      [ ! -d "$1" ] || die "output path is a directory: $1" ;;
+    *)
+      if [ -e "$1" ]; then
+        [ -d "$1" ] || die "output path exists and is not a directory: $1 (end it in .zip for a ZIP)"
+        [ -z "$(ls -A "$1")" ] || die "output directory is not empty: $1"
+      fi ;;
+  esac
+
+  _tmp=$(mktemp -d "${TMPDIR:-/tmp}/endor-cowork.XXXXXX") || die "could not create a temporary directory"
+  trap 'rm -rf "$_tmp"' EXIT
+  mkdir -p "$_tmp/.claude-plugin" "$_tmp/hooks" "$_tmp/scripts"
+  cp "$_src/.claude-plugin/plugin.json" "$_tmp/.claude-plugin/plugin.json"
+  cp "$_src/scripts/endor-hook.sh" "$_tmp/scripts/endor-hook.sh"
+  cp "$SCRIPT_DIR/download_endorctl.sh" "$_tmp/scripts/bootstrap.sh"
+  build_cowork_hooks > "$_tmp/hooks/hooks.json"
+  # Fixed modes, independent of the builder's umask.
+  chmod 755 "$_tmp/.claude-plugin" "$_tmp/hooks" "$_tmp/scripts" "$_tmp/scripts/endor-hook.sh"
+  chmod 644 "$_tmp/.claude-plugin/plugin.json" "$_tmp/hooks/hooks.json" "$_tmp/scripts/bootstrap.sh"
+  # 0600, like the ZIP below: both hold the key.
+  ( umask 077; build_cowork_env > "$_tmp/endor.env" )
+
+  case "$1" in
+    *.zip)
+      # zip appends to an existing archive, so remove it first.
+      _abs="$(CDPATH='' cd -- "$_parent" && pwd)/$(basename -- "$1")"
+      rm -f "$_abs"
+      ( umask 077; cd "$_tmp" && zip -qrX "$_abs" .claude-plugin hooks scripts endor.env ) \
+        || die "zip failed writing $1"
+      echo "render.sh: wrote $1 (agent=$agent, plugin ZIP; holds the API key)" >&2 ;;
+    *)
+      mkdir -p "$1"
+      cp -R "$_tmp/." "$1/"
+      echo "render.sh: wrote $1/ (agent=$agent, plugin directory; endor.env holds the API key)" >&2 ;;
+  esac
 }
 
 # Codex takes its hooks as TOML (config.toml / requirements.toml schema), not
@@ -377,12 +506,42 @@ build_copilot() {
   printf '  }\n}\n'
 }
 
+# Cortex Code takes the Claude Code hooks format, with the "*" matcher on every
+# event. The event set is the one endorctl audits for Cortex Code; Stop,
+# Notification, and PermissionRequest are not audited, so registering them would
+# only add a process start per event. The installer (install-cortexcode.sh)
+# finds Endor's entries in a user's file by the "ai-audit cortexcode" in the
+# command, so a merge into an existing file can replace them on the next run.
+cortexcode_hook() {  # $1=event  $2=js-escaped command  $3=timeout secs  $4=trailing "," or ""
+  printf '    "%s": [\n      {\n        "matcher": "*",\n        "hooks": [\n          {\n            "type": "command",\n            "command": "%s",\n            "timeout": %s\n          }\n        ]\n      }\n    ]%s\n' \
+    "$1" "$2" "$3" "$4"
+}
+
+build_cortexcode() {
+  _s=$(js "$cmd_session"); _a=$(js "$cmd_audit")
+  # As for Copilot: only the Windows session hook downloads inline, so only it
+  # gets a ceiling longer than 30s.
+  case "$target_os" in
+    windows) _session_timeout=1800 ;;
+    *)       _session_timeout=30 ;;
+  esac
+  printf '{\n  "hooks": {\n'
+  cortexcode_hook SessionStart     "$_s" "$_session_timeout" ,
+  cortexcode_hook UserPromptSubmit "$_a" 30 ,
+  cortexcode_hook PreToolUse       "$_a" 30 ,
+  cortexcode_hook PostToolUse      "$_a" 30 ,
+  cortexcode_hook SessionEnd       "$_a" 30 ""
+  printf '  }\n}\n'
+}
+
 # --- emit ---------------------------------------------------------------------
-emit() { case "$agent" in claude) build_claude ;; cursor) build_cursor ;; codex) build_codex ;; copilot) build_copilot ;; esac; }
-case "$agent" in claude) def_out="claude-settings.json" ;; cursor) def_out="cursor-hooks.json" ;; codex) def_out="codex-requirements.toml" ;; copilot) def_out="copilot-hooks.json" ;; esac
+emit() { case "$agent" in claude) build_claude ;; cursor) build_cursor ;; codex) build_codex ;; copilot) build_copilot ;; cortexcode) build_cortexcode ;; esac; }
+case "$agent" in claude) def_out="claude-settings.json" ;; cursor) def_out="cursor-hooks.json" ;; codex) def_out="codex-requirements.toml" ;; copilot) def_out="copilot-hooks.json" ;; cortexcode) def_out="cortexcode-hooks.json" ;; claude-cowork) def_out="endor-cowork-governance.zip" ;; esac
 out_path="${output:-$def_out}"
 
-if [ "$out_path" = "-" ]; then
+if [ "$agent" = claude-cowork ]; then
+  emit_cowork "$out_path"
+elif [ "$out_path" = "-" ]; then
   emit
 else
   out_dir=$(dirname -- "$out_path")

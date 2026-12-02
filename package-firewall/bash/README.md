@@ -10,6 +10,7 @@ Generates self-contained shell scripts for IT admins to push via MDM (Kandji, Ja
 bash/
 ├── generate.sh
 ├── lib/
+│   ├── attribution.sh       ← the user attribution label, and the console user
 │   └── common.sh
 ├── templates/
 │   ├── envsh.sh             ← orchestration: writes env.sh, sources from shell profiles
@@ -18,7 +19,8 @@ bash/
 │   ├── go.sh                ← orchestration: go env file write
 │   ├── maven.sh             ← orchestration: ~/.m2/settings.xml write (XML-aware)
 │   ├── nuget.sh             ← orchestration: ~/.nuget/NuGet/NuGet.Config write (section-aware XML)
-│   ├── vscode.sh            ← VS Code product.json patch + launchd/systemd remediation
+│   ├── ruby.sh              ← orchestration: ~/.bundle/config (Bundler mirror) and ~/.gemrc (gem source) writes
+│   ├── vscode.sh            ← VS Code: product.json patch + launchd/systemd remediation, policy.json
 │   └── remove.sh            ← orchestration: sentinel block removal
 └── out/                     ← generated scripts (gitignore this)
     └── <namespace>/
@@ -27,6 +29,7 @@ bash/
         ├── endor-go.sh
         ├── endor-maven.sh
         ├── endor-nuget.sh
+        ├── endor-ruby.sh
         ├── endor-vscode.sh
         ├── endor-all.sh
         └── endor-remove.sh
@@ -41,6 +44,8 @@ bash/
 ├── goenv.txt                ← go env file content  (path resolved via `go env GOENV`)
 ├── mavensettings_server.txt ← ~/.m2/settings.xml <server> entry  (merged into <servers>)
 ├── mavensettings_mirror.txt ← ~/.m2/settings.xml <mirror> entry  (merged into <mirrors>)
+├── bundleconfig.txt         ← ~/.bundle/config keys  (Bundler mirror)
+├── gemrc.txt                ← ~/.gemrc :sources: block  (gem)
 ├── nugetconfig_sources.txt        ← NuGet.Config <packageSources> items  (clear + Endor source)
 ├── nugetconfig_credentials.txt    ← NuGet.Config <packageSourceCredentials> item
 └── nugetconfig_sourcemapping.txt  ← NuGet.Config <packageSourceMapping> items  (only when the section exists)
@@ -94,6 +99,14 @@ Everything else makes `generate.sh` exit non-zero rather than emit registry URLs
 
 `ENDOR_NAMESPACE` is checked separately, against a different rule: letters, digits, dots, hyphens and underscores — underscore is allowed here, and there is no scheme or port. Empty, `.` and `..` are rejected outright, because they would collapse the `out/<namespace>/` path. Names that merely look unusual, such as `.hidden`, `...` or `-rf`, are accepted: they stay inside `out/` and contain no character that could alter the generated scripts.
 
+`ENDOR_VSCODE_ENABLE_PATCH` and `ENDOR_VSCODE_ENABLE_POLICY` choose how `endor-vscode.sh` and `endor-all.sh` configure VS Code: patch `product.json`, set VS Code's `ExtensionGalleryServiceUrl` policy, or both. Both are off by default, so without them the scripts leave VS Code alone. Each takes `true`, `false`, `1` or `0`, in any case; any other value makes `generate.sh` exit non-zero. `ENDOR_VSCODE_POLICY_AUTH` (`github` or `microsoft`) is optional and allowed only with the policy. It has no default: unset, the script sets no sign-in provider (and removes one it set before), so VS Code uses its own default. `ENDOR_VSCODE_MACOS_DAEMON` is a deprecated name for `ENDOR_VSCODE_ENABLE_PATCH`: `generate.sh` warns, and stops if the two disagree. So `ENDOR_VSCODE_MACOS_DAEMON=0`, which used to leave Linux patched, now turns the patch off on Linux too. Read [the comparison](../README.md#vs-code) and [`endor-vscode.sh`](#endor-vscodesh) before enabling either. **The policy turns the Extensions Marketplace off for anyone who isn't signed in with an eligible account.**
+
+```bash
+ENDOR_VSCODE_ENABLE_PATCH=true      # patch product.json (on macOS, the re-signing daemon)
+ENDOR_VSCODE_ENABLE_POLICY=true     # set the ExtensionGalleryServiceUrl policy
+ENDOR_VSCODE_POLICY_AUTH=microsoft  # optional, with the policy: sign in with Entra ID
+```
+
 Re-running `generate.sh` overwrites the same `out/<namespace>/` directory — no accumulation of stale directories.
 
 ---
@@ -111,11 +124,17 @@ Each script in `out/<namespace>/` carries all Endor configuration it needs. The 
 | `endor-go.sh` | Team uses Go only |
 | `endor-maven.sh` | Team uses Java / Maven only |
 | `endor-nuget.sh` | Team uses .NET / NuGet only |
+| `endor-ruby.sh` | Team uses Ruby (Bundler, gem) only |
 | `endor-vscode.sh` | Team uses Microsoft VS Code Stable extensions |
 | `endor-all.sh` | Team uses multiple ecosystems — single-script deploy |
+| `endor-vscode-disable-patch.sh`, `endor-vscode-disable-policy.sh` | Turning off one VS Code method, for example when switching to the other |
 
 
 Upload the script file. Ensure it runs as **root** — the script detects the logged-in console user internally and writes config files to the correct home directory.
+
+With no one logged in (at the login window, or in Setup Assistant during enrollment), the package-manager scripts, `endor-all.sh` included, exit 1 without changing anything, so run them while a user is logged in, for example at login or at a recurring check-in. `endor-vscode.sh` and the disable scripts are machine-wide and need no user. `endor-remove.sh` removes the machine-wide configuration (VS Code's, and root's `.gemrc`), leaves the user's files, and exits 1, so run it again once the user logs in.
+
+The scripts take one optional argument, `--dry-run`. They ignore the target volume, computer name and user that Jamf Pro passes as `$1`–`$3`, and any script parameters left empty, so `--dry-run` also works as a Jamf parameter. Leave the other parameters empty: any other value makes the script exit 1.
 
 ---
 
@@ -132,9 +151,10 @@ export ENDOR_NPM_REGISTRY_URL="..."  # used by npm, yarn 2+
 export ENDOR_PYPI_URL="..."          # used by uv
 export POETRY_HTTP_BASIC_ENDOR_FIREWALL_USERNAME="..."
 export POETRY_HTTP_BASIC_ENDOR_FIREWALL_PASSWORD="..."
+export BUNDLE_FACTORY__ENDORLABS__COM="..."   # <attributed-user>:<secret>, percent-encoded — used by bundler
 ```
 
-Shell profiles (`.zshrc`, `.bash_profile`, `.bashrc`) each get a one-line sentinel block that sources this file. Config files reference env vars rather than baking credentials — except pip, which cannot expand env vars.
+Shell profiles (`.zshrc`, `.bash_profile`, `.bashrc`) each get a one-line sentinel block that sources this file. Config files reference env vars rather than baking credentials — except pip and gem, which cannot expand env vars.
 
 **Credential rotation**: update `env.sh` on target machines (redeploy MDM script). No config file changes needed.
 
@@ -271,7 +291,89 @@ Key behaviour:
 
 ---
 
+### `endor-ruby.sh`
+
+Writes `~/.config/endor/env.sh` and an Endor-managed block to:
+
+| File | Covers | Credentials |
+|---|---|---|
+| `~/.bundle/config` | Bundler (`bundle install` / `add` / `update` / `lock`) under every Ruby on the machine — system, rbenv, rvm, asdf | `BUNDLE_FACTORY__ENDORLABS__COM` env var exported by `env.sh` — Bundler reads any `BUNDLE_*` variable as a setting |
+| `~/.gemrc` | `gem install` / `update` / `fetch` under every Ruby (RubyGems ≥ 3.2 reads `~/.config/gem/gemrc` only when `~/.gemrc` is absent, so `~/.gemrc` is always the file written) | Literal, percent-encoded `user:password` in the source URL — gemrc cannot expand env vars and RubyGems has no other credential channel for downloads |
+| root's `.gemrc` (`/var/root` on macOS, `/root` on Linux; only when the script runs as root) | `sudo gem install` — Apple's Ruby installs into root-owned `/Library/Ruby/Gems`, and `sudo` may reset `HOME` to root's | same |
+
+What ends up in the file (no secret — only the mirror):
+
+```yaml
+---
+BUNDLE_JOBS: "4"                                   # pre-existing, kept
+# ===== BEGIN ENDOR PACKAGE FIREWALL (managed — do not edit) =====
+BUNDLE_MIRROR__HTTPS://RUBYGEMS__ORG/: "https://factory.endorlabs.com/v1/namespaces/my-team/firewall/gem/"
+BUNDLE_MIRROR__RUBYGEMS__ORG: "https://factory.endorlabs.com/v1/namespaces/my-team/firewall/gem/"
+# ===== END ENDOR PACKAGE FIREWALL =====
+```
+
+Key behaviour:
+- **A mirror, not a source change.** `mirror.https://rubygems.org/` makes Bundler fetch everything a Gemfile asks of rubygems.org from the firewall instead. Gemfiles keep `source "https://rubygems.org"` and `Gemfile.lock` keeps `remote: https://rubygems.org/`, so nothing firewall-related is committed, and a fresh `bundle init` project is covered with no developer action. The bare-host key `mirror.rubygems.org` also catches `http://rubygems.org`. Private `source "https://gems.corp" do … end` blocks are not redirected and keep their own credentials.
+- **Credentials by host, from env.sh.** Bundler treats any `BUNDLE_*` environment variable as a setting, so `env.sh` exports `BUNDLE_<HOST>` (`factory.endorlabs.com` → `FACTORY__ENDORLABS__COM`; `.` → `__`, `-` → `___`, port dropped) and Bundler applies it to every request to that host, whichever project sends it — developers never need the secret, and nothing secret is written to `~/.bundle/config`. The value is the attributed username and the API secret, percent-encoded as Bundler requires (raw `+ / = @ :` are rejected). `bundle config list` shows it as `[REDACTED]`. Same model as npm / Maven / NuGet, same limit: only processes that source `env.sh` get it.
+- **Survives `bundle config`.** A successful `bundle config set --global …` rewrites the file, dropping comments (the sentinels) but keeping keys. The writer therefore also recognises Endor lines by key and value, so re-runs replace stale copies instead of duplicating them, and removal still finds them.
+- **No fallback.** If a user `mirror.https://rubygems.org.fallback_timeout` exists, the block repeats the key with `0` (last key wins) — otherwise Bundler would silently use rubygems.org whenever the firewall is unreachable.
+- **Existing mirrors** (Artifactory, Nexus — `mirror.https://rubygems.org/` or `mirror.all`): the script warns and exits 1. The Endor keys are appended last and win for rubygems.org (Bundler takes the last value of a duplicated key, silently); a user `mirror.all` still beats every per-source mirror and must be removed. The user's line stays in the file only until the next `bundle config set --global …` — Bundler then re-serialises one value per key and the earlier one is gone, so removal cannot restore it after that. Customers already routing through a registry should use the registry-side integration instead.
+- **Removal** strips the block and any stale Endor lines, leaves every other key (a pre-existing user mirror becomes active again) and deletes the file only when nothing but the `---` header remains.
+- **Limits**: a project `.bundle/config` wins over the global file for that project — it is sometimes committed, and `bundle config set …` run *without* `--global` inside a project writes it; `BUNDLE_IGNORE_CONFIG=1` and `BUNDLE_USER_CONFIG` / `BUNDLE_USER_HOME` / `BUNDLE_CONFIG` bypass or relocate the global file; `git:` and `path:` sources never touch rubygems.org; `bundle install --local`, `vendor/cache` and already-installed gems make no request at all; `gem install` / `gem update` ignore Bundler config (covered by `~/.gemrc`, below); IDEs launched from the Dock do not inherit `env.sh`, so Bundler there gets a 401 from the firewall rather than a silent bypass.
+
+What ends up in `~/.gemrc` (the user's other keys are kept; their `:sources:` is replaced):
+
+```yaml
+---
+gem: --no-document                               # pre-existing, kept
+# ===== BEGIN ENDOR PACKAGE FIREWALL (managed — do not edit) =====
+:sources:
+- https://<attributed-user>:<api-secret>@factory.endorlabs.com/v1/namespaces/my-team/firewall/gem/
+# ===== END ENDOR PACKAGE FIREWALL =====
+```
+
+gem behaviour:
+- **The firewall is the only source.** `gem` queries every URL in `:sources:` and installs the best match from any of them, so a second public source is a bypass. The user's `:sources:` key — rubygems.org and private servers alike — is removed; a private server is reported with a warning and exit 1, because it is unreachable through `gem` until removal.
+- **Original file backed up, not commented out.** A successful `gem sources --add/--remove` rewrites `~/.gemrc` from memory and drops every comment, so the pre-install file is copied verbatim to `~/.gemrc.endor-bak` (once — never overwritten by re-runs) and copied back on removal. A `~/.gemrc` that did not exist before is deleted on removal.
+- **XDG file.** RubyGems ≥ 3.2 reads `~/.config/gem/gemrc` only when `~/.gemrc` is absent, and creating `~/.gemrc` hides it completely; Apple's RubyGems 3.0 never reads it. When only the XDG file exists, `~/.gemrc` is built from a copy of it (sources replaced) and the XDG file is left untouched; removal deletes `~/.gemrc`, so the XDG file is active again.
+- **Format.** Only the block-list, symbol-key form is written — the one form both RubyGems parsers accept (Psych up to 3.4.20, RubyGems' own line parser from 3.4.21); flow style `[a, b]` breaks both and is replaced.
+- **Command defaults that add sources** (`gem: --source …`, `install: -s …`, `--clear-sources`) in the user file, the XDG file or any Ruby's system-wide gemrc (`gem env` → SYSTEM CONFIGURATION DIRECTORY; never edited) apply on top of `:sources:` and would reach another server: the script warns and exits 1.
+- **Root.** The same block goes to root's `.gemrc` when the script runs as root, so `sudo gem install` and `sudo -H` / `sudo -i` are covered whatever the sudo policy does with `HOME`; root-run installs are attributed to the console user that was logged in at install time.
+- **Credentials** are literal and are shown by `gem sources`, `gem env` and `gem install -V` — the same exposure as pip/uv/go; the file is `0600`.
+- **Limits**: `gem install -s URL …` (appends a source), `--clear-sources -s URL`, `--config-file`, `--norc` and `GEMRC=…` override the file; `gem sources --add https://rubygems.org/` is live until the next MDM run; a `.gem` already in the gem cache installs without the `.gem` request (the index and gemspec are still fetched through the firewall); Bundler ignores `.gemrc` (it has its own mirror, above).
+
+---
+
 ### `endor-vscode.sh`
+
+Routes Microsoft VS Code Stable's extension gallery through the firewall, by the
+methods `endor-vscode.sh` was generated with (see [the comparison](../README.md#vs-code)):
+
+- **The patch** (`ENDOR_VSCODE_ENABLE_PATCH=true`): edits `product.json`, and
+  keeps it edited across VS Code updates.
+- **The policy** (`ENDOR_VSCODE_ENABLE_POLICY=true`): sets VS Code's
+  `ExtensionGalleryServiceUrl` policy.
+
+With neither, the script prints a skip line and changes nothing. Both use the same
+URL:
+
+```
+https://factory.endorlabs.com/v1/namespaces/my-team/firewall/vscode/_ak/<base64url-token>
+```
+
+The token is the unpadded Base64 URL encoding of
+`ENDOR_API_KEY_ID:ENDOR_API_SECRET`.
+
+Run as root. Restart VS Code after initial deployment if it is open.
+
+Supported scope: Microsoft VS Code Stable at
+`/Applications/Visual Studio Code.app`, or at
+`/usr/share/code/resources/app/product.json`, where Microsoft's `.deb` and
+`.rpm` packages install it. Insiders, VSCodium, Code OSS (including Arch's
+`code` package), Snap, Flatpak, and arbitrary portable/tarball installs are
+excluded.
+
+#### The patch
 
 Patches Microsoft VS Code Stable's installation-level `product.json`:
 
@@ -283,32 +385,207 @@ Patches Microsoft VS Code Stable's installation-level `product.json`:
 }
 ```
 
-The token is the unpadded Base64 URL encoding of
-`ENDOR_API_KEY_ID:ENDOR_API_SECRET`. The patch preserves every unrelated field
-and removes `extensionsGallery.extensionUrlTemplate` entirely, which disables
-VS Code's direct upstream fallback.
+The patch preserves every unrelated field and removes
+`extensionsGallery.extensionUrlTemplate` entirely, which disables VS Code's
+direct upstream fallback.
 
 The script applies immediately and installs drift remediation:
 
-- **macOS**: `/Library/LaunchDaemons/com.endorlabs.vscode-firewall.plist` watches
-  `/Applications` and invokes a worker after VS Code updater replacements.
-- **Linux**: `endor-vscode-firewall.path` watches `/usr/share/code` and
-  `/usr/lib/code`; its oneshot systemd service reapplies the patch.
+- **macOS**: `/Library/LaunchDaemons/com.endorlabs.vscode-firewall.plist` runs a
+  worker when `/Applications/Visual Studio Code.app` or a user's VS Code update
+  cache (`~/Library/Caches/com.microsoft.VSCode.ShipIt`) changes, and every 60
+  seconds. It re-signs VS Code: read [macOS code signing](#macos-code-signing)
+  before enabling the patch for Macs.
+- **Linux**: three triggers run the same worker, one at a time (a lock under
+  `/var/lib/endor/vscode-firewall`):
+  - **dpkg hook** (Debian, Ubuntu): `/etc/dpkg/dpkg.cfg.d/endor-vscode-firewall`
+    runs the worker after every dpkg run, so an upgrade through apt,
+    unattended-upgrades or `dpkg -i` is patched before the command returns.
+  - **Path unit**: `endor-vscode-firewall.path` watches
+    `/usr/share/code/resources/app`. dpkg and rpm unpack a new VS Code as
+    temporary files and rename them into place at the end, so the worker
+    waits for that (up to 5 minutes) before patching.
+  - **Timer**: `endor-vscode-firewall.timer` runs the worker every minute. It
+    catches changes the path unit misses: systemd doesn't watch while the
+    worker runs. On RPM systems (Fedora, RHEL), which have no built-in package
+    hook, the path unit and the timer are what patch an upgrade.
+
+  File-integrity tools (`debsums`, `rpm -V`, AIDE) report `product.json` as
+  modified. That is expected.
 
 Re-running is idempotent. Credential rotation and updater remediation modify
 only `serviceUrl` and `extensionUrlTemplate`; every other current
 `product.json` value is preserved.
 
-Run as root. Restart VS Code after initial deployment if it is open.
+#### The policy
 
-Supported scope: Microsoft VS Code Stable at
-`/Applications/Visual Studio Code.app`,
-`/usr/share/code/resources/app/product.json`, or
-`/usr/lib/code/resources/app/product.json`. Insiders, VSCodium, Code OSS,
-Snap, Flatpak, and arbitrary portable/tarball installs are excluded.
+> [!IMPORTANT]
+> Once the policy is set, VS Code turns the Extensions Marketplace off until the
+> user signs in with an eligible account. With VS Code's default sign-in
+> provider (GitHub, as of VS Code 1.142), which applies when
+> `ENDOR_VSCODE_POLICY_AUTH` is unset, or with `ENDOR_VSCODE_POLICY_AUTH=github`,
+> that is a GitHub account with a Copilot Business or Enterprise seat, or a
+> GitHub Enterprise account. With `ENDOR_VSCODE_POLICY_AUTH=microsoft`, it is a
+> Microsoft Entra ID work or school account. It doesn't fall back to
+> `product.json`. See [the comparison](../README.md#vs-code).
 
-> On macOS, changing a bundled resource invalidates the app's original
-> code-signature seal. The script does not ad-hoc re-sign VS Code.
+- **Linux**: the script writes `ExtensionGalleryServiceUrl`, and
+  `ExtensionGalleryAuthProvider` when `ENDOR_VSCODE_POLICY_AUTH` is set, into
+  `/etc/vscode/policy.json`, which VS Code 1.106 and later read. Other keys in
+  the file are kept. The file is mode `0644`, because VS Code runs as the user.
+  The script refuses to change a `policy.json` that is a symbolic link, isn't
+  owned by root, or that others can write to, or that isn't a JSON object (VS
+  Code then ignores every policy in it). It also leaves alone a URL that isn't
+  Endor's, and a sign-in provider it didn't set; it warns and exits 1 in each
+  case. A record in `/var/lib/endor/vscode-policy` (root only) says whether the
+  script created the file and which provider it wrote, so removal takes only
+  what Endor set. The record never holds the URL.
+- **macOS**: VS Code reads the policy from managed preferences for the
+  `com.microsoft.VSCode` domain, which an MDM configuration profile sets and
+  users can't override. So `generate.sh` writes the policy as a profile, and
+  `endor-vscode.sh` only checks it on each Mac. See
+  [The macOS profile](#the-macos-profile).
+
+The script warns when the installed VS Code is too old for the policy: older
+than 1.106 on Linux, or than 1.137 with `ENDOR_VSCODE_POLICY_AUTH`. With the
+patch enabled too, an old VS Code is only a note for the first, because the
+patch covers it until it's updated.
+
+#### The macOS profile
+
+With `ENDOR_VSCODE_ENABLE_POLICY=true`, `generate.sh` also writes two files to
+`out/<namespace>/`. Both hold the credential, so they are mode `600`: keep them
+out of source control, and upload the files themselves, not their text.
+
+| File | What it is |
+|---|---|
+| `endor-vscode.mobileconfig` | A configuration profile, identifier `com.endorlabs.package-firewall.vscode`, with one `com.microsoft.VSCode` payload: `ExtensionGalleryServiceUrl`, and `ExtensionGalleryAuthProvider` only when `ENDOR_VSCODE_POLICY_AUTH` is set. Its UUIDs come from its content, so regenerating with the same values gives the same file |
+| `endor-vscode-policy.plist` | The same keys as a plain property list, for MDMs that ask for a preference domain and a file |
+
+Upload one of them, scoped to the Macs that should use the policy:
+
+- **Jamf Pro**: Computers → Configuration Profiles → **Upload**, and choose
+  `endor-vscode.mobileconfig`. Or create a profile with an **Application &
+  Custom Settings** payload: **Upload**, preference domain
+  `com.microsoft.VSCode`, and `endor-vscode-policy.plist`.
+- **Kandji**: Library → Add New → **Custom Profile**, and upload
+  `endor-vscode.mobileconfig`. Assign it to the Blueprints.
+- **Intune**: Devices → macOS → Configuration → Create → **Templates →
+  Custom**, and upload `endor-vscode.mobileconfig`. Or choose **Templates →
+  Preference file**, with domain `com.microsoft.VSCode` and
+  `endor-vscode-policy.plist`.
+- **JumpCloud**: an **MDM Custom Configuration Profile** policy, uploading
+  `endor-vscode.mobileconfig`. JumpCloud replaces the profile's outer
+  identifier with its own, which doesn't matter: VS Code reads only the payload.
+
+Each run of `endor-vscode.sh` on a Mac reads `/Library/Managed
+Preferences/com.microsoft.VSCode.plist` and the per-user files beneath it.
+
+| Outcome | When |
+|---|---|
+| Reports success | A profile sets this script's URL |
+| A note, exit 0 | No profile sets it yet (scripts and profiles arrive in any order at enrollment) |
+| A warning, exit 1 | A profile sets an older Endor URL (rotated credentials, or another namespace), a gallery that isn't Endor's, or, with `ENDOR_VSCODE_POLICY_AUTH` set, a different sign-in provider or none. Without `ENDOR_VSCODE_POLICY_AUTH`, any provider the profile sets is accepted |
+
+It also warns when VS Code is older than 1.99, or than 1.137 with
+`ENDOR_VSCODE_POLICY_AUTH`.
+
+To check a Mac by hand:
+
+```bash
+plutil -p "/Library/Managed Preferences/com.microsoft.VSCode.plist"
+```
+
+In VS Code, **Developer: Policy Diagnostics** lists the policies it applies.
+
+- **One profile per domain.** If another profile already manages
+  `com.microsoft.VSCode` (for example one based on Microsoft's sample, which
+  sets `ExtensionGalleryServiceUrl` to an empty string), macOS doesn't say which
+  wins. Put Endor's keys into that profile instead of uploading a second one.
+- **Rotating credentials** changes the URL, so regenerate and upload the new
+  profile in place of the old one. VS Code asks users to restart when the
+  policy changes.
+- **Removing it**: delete the profile in your MDM. `endor-remove.sh` can't
+  remove a profile; it warns while one still sets an Endor URL.
+
+#### A method left by an earlier deployment
+
+`endor-vscode.sh` never removes a method it wasn't generated with: that would
+turn the firewall off. If the patch (the daemon or systemd units, the worker, or
+an Endor URL in `product.json`) or the policy (an Endor URL in
+`/etc/vscode/policy.json`, or in a configuration profile on a Mac) is still in
+place from an earlier deployment, the script leaves it, warns and exits 1. To
+clear the warning, regenerate with that method's variable to keep it, or remove
+it: run `endor-vscode-disable-patch.sh` or `endor-vscode-disable-policy.sh`, or
+on a Mac delete the profile in your MDM. See [Switching
+methods](../README.md#switching-methods-and-turning-one-off) for the order that
+keeps the firewall on.
+
+#### macOS code signing
+
+Microsoft's code signature seals `product.json`. Editing it in place makes
+Gatekeeper report "Visual Studio Code is damaged and can't be opened" the first
+time an updated VS Code launches. So the worker never edits the app in place:
+
+1. It copies the app into `/Library/Application Support/Endor Labs/vscode-firewall/`
+   (root only) and checks that the copy is Microsoft's code, changed at most by
+   Endor's `product.json` edit.
+2. It patches the copy, signs the outer app with a certificate unique to the Mac,
+   and swaps it into `/Applications`. Microsoft's original is kept for removal.
+3. When VS Code downloads an update, the worker patches and signs the download
+   before VS Code installs it, so the first session after **Restart to Update**
+   already uses the firewall.
+
+The certificate is self-signed, valid for 10 years and renewed 30 days before it
+expires. Its key is non-exportable and lives in the System keychain. Nothing has to
+trust it, and no MDM profile is needed. The app's designated requirement accepts
+Microsoft's certificate or the Mac's own, so VS Code's updater keeps installing
+Microsoft releases.
+
+The worker leaves alone any app it can't vouch for: another signer, ad-hoc or
+unsigned builds, added or changed files, or nested code not signed by Microsoft.
+It logs a warning and exits non-zero.
+
+What users and admins notice:
+
+- **A keychain prompt after each VS Code update**, and once at the first
+  migration: macOS asks for the login password before VS Code can use its "Code
+  Safe Storage" item. Choose **Always Allow**. **Deny** only hides saved sign-ins
+  (GitHub, Settings Sync) for that session; nothing is deleted, and the next
+  launch asks again.
+- **One privacy prompt at migration**: permissions such as access to Documents
+  are asked for once more after the first migration, not after updates.
+- **A different signer**: VS Code shows `Authority=Endor Labs VS Code Firewall (…)`
+  and `TeamIdentifier=not set`, and is not notarized. EDR, Santa or PPPC rules
+  keyed on Microsoft's Team ID `UBF8T346G9` no longer match it; review them
+  before deploying.
+- **Open sessions** keep running and use the firewall from their next start.
+
+For defense in depth, block `marketplace.visualstudio.com/_apis` and
+`www.vscode-unpkg.net` at your web gateway, so a session that is not using the
+firewall can't find or update extensions. This matters with the policy alone
+too: `code --install-extension` ignores the policy.
+
+Don't block `*.gallery.vsassets.io` or `*.gallerycdn.vsassets.io`. The firewall
+checks each extension download, then redirects VS Code to those hosts for the
+file, and VS Code reads each extension's manifest and signature from
+`*.gallerycdn.vsassets.io` directly. Blocking either breaks installs and updates
+through the firewall. Because these hosts stay reachable, a `.vsix` downloaded
+by hand can still be installed.
+
+Troubleshooting, as root:
+
+```bash
+/bin/bash "/Library/Application Support/Endor Labs/vscode-firewall/worker.sh" --status
+tail -n 50 "/Library/Logs/Endor Labs/vscode-firewall.log"
+codesign -dvv "/Applications/Visual Studio Code.app"
+```
+
+`endor-remove.sh` swaps Microsoft's original app back in (byte-identical and
+notarized) and deletes the signing identity. If there is no original, for example
+on a Mac first patched in place by an earlier version of this script, it restores
+`product.json` in a re-signed copy, and VS Code's next update replaces that with
+Microsoft's build.
 
 ---
 
@@ -375,9 +652,14 @@ always-auth=true
 
 To remove the Endor firewall configuration from a machine, deploy
 `endor-remove.sh`. It removes package-manager sentinel blocks, unloads the VS
-Code launchd/systemd watcher, and restores the stable default values for
+Code launchd daemon or systemd units, timer and dpkg hook, and restores the stable default values for
 `serviceUrl` and `extensionUrlTemplate`. Other `product.json` modifications are
-left intact.
+left intact. To remove only one VS Code method, deploy
+`endor-vscode-disable-patch.sh` or `endor-vscode-disable-policy.sh` instead. On
+Linux `endor-remove.sh` also removes Endor's keys from `/etc/vscode/policy.json`,
+and the file itself if `endor-vscode.sh` created it and nothing else is in it. On
+macOS, remove the policy's configuration profile in your MDM; `endor-remove.sh`
+warns while a profile still sets an Endor URL.
 
 You can deploy a removal script that does this automatically:
 
@@ -413,6 +695,9 @@ remove_block() {
 | `~/.nuget/NuGet/NuGet.Config` | Contains `%ENDOR_*%` references only — no credentials baked in (unless you opt into the `{{ATTR_USER}}` / `{{API_SECRET}}` fill). File is `chmod 600`. |
 | VS Code `product.json` | Contains the authenticated `_ak/<token>` gallery URL and is readable by local users because VS Code must consume it. |
 | VS Code worker state | Root-owned (`0700`) and contains the generated remediation worker. |
+| `/etc/vscode/policy.json` | Contains the authenticated `_ak/<token>` gallery URL and is readable by local users (`0644`) because VS Code must read it. |
+| `/var/lib/endor/vscode-policy` | Root-only (`0700`). Records whether the script created `policy.json` and which sign-in provider it wrote; never the URL. |
+| `endor-vscode.mobileconfig`, `endor-vscode-policy.plist` | Contain the authenticated `_ak/<token>` gallery URL. Generated `0600`; restrict who can read them in your MDM. On a Mac, managed preferences are readable by local users. |
 | Shell profiles | Contain a single `source ~/.config/endor/env.sh` line. No credentials. |
 | API secret in MDM | The generated scripts contain the API key and secret in plaintext (used to write `env.sh`). Restrict access to the MDM policy and the generated `out/` directory. |
 | `out/` directory | Add to `.gitignore`. Do not commit generated scripts to source control. |

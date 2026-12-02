@@ -10,6 +10,7 @@ Generates self-contained PowerShell scripts for IT admins to push via MDM (Intun
 powershell/
 ├── generate.ps1
 ├── lib/
+│   ├── attribution.ps1      ← the user attribution label, and the console user
 │   └── common.ps1
 ├── templates/
 │   ├── script-header.ps1    ← generated script preamble (user detection, arg parsing)
@@ -18,7 +19,9 @@ powershell/
 │   ├── python.ps1           ← orchestration: pip / uv config file writes
 │   ├── go.ps1               ← orchestration: go env file write
 │   ├── maven.ps1            ← orchestration: .m2\settings.xml write (XML-aware)
-│   ├── vscode.ps1           ← VS Code product.json patch + scheduled remediation
+│   ├── nuget.ps1            ← orchestration: %APPDATA%\NuGet\NuGet.Config write (section-aware XML)
+│   ├── ruby.ps1             ← orchestration: .bundle\config (Bundler mirror) and .gemrc (gem source) writes
+│   ├── vscode.ps1           ← VS Code: product.json patch + scheduled remediation, HKLM policy
 │   └── remove.ps1           ← orchestration: sentinel block + registry env var removal
 └── out/                     ← generated scripts (gitignore this)
     └── <namespace>/
@@ -26,6 +29,8 @@ powershell/
         ├── endor-python.ps1
         ├── endor-go.ps1
         ├── endor-maven.ps1
+        ├── endor-nuget.ps1
+        ├── endor-ruby.ps1
         ├── endor-vscode.ps1
         ├── endor-all.ps1
         └── endor-remove.ps1
@@ -38,7 +43,12 @@ powershell/
 ├── uvtoml.txt               ← %APPDATA%\uv\uv.toml content
 ├── goenv.txt                ← go env file content  (path resolved via `go env GOENV`)
 ├── mavensettings_server.txt ← %USERPROFILE%\.m2\settings.xml <server> entry  (merged into <servers>)
-└── mavensettings_mirror.txt ← %USERPROFILE%\.m2\settings.xml <mirror> entry  (merged into <mirrors>)
+├── mavensettings_mirror.txt ← %USERPROFILE%\.m2\settings.xml <mirror> entry  (merged into <mirrors>)
+├── bundleconfig.txt         ← .bundle\config keys  (Bundler mirror)
+├── gemrc.txt                ← .gemrc :sources: block  (gem)
+├── nugetconfig_sources.txt        ← NuGet.Config <packageSources> items  (clear + Endor source)
+├── nugetconfig_credentials.txt    ← NuGet.Config <packageSourceCredentials> item
+└── nugetconfig_sourcemapping.txt  ← NuGet.Config <packageSourceMapping> items  (only when the section exists)
 ```
 
 ---
@@ -94,6 +104,14 @@ Everything else makes `generate.ps1` exit non-zero rather than emit registry URL
 
 `ENDOR_NAMESPACE` is checked separately, against a different rule: letters, digits, dots, hyphens and underscores — underscore is allowed here, and there is no scheme or port. Empty, `.` and `..` are rejected outright, because they would collapse the `out/<namespace>/` path. Names that merely look unusual, such as `.hidden` or `-rf`, are accepted: they stay inside `out/` and contain no character that could alter the generated scripts. Windows adds one wrinkle: Win32 path canonicalization strips trailing dots from the final path segment, so a name ending in a dot loses it — `my-team.` writes to `out/my-team`, and an all-dots name such as `...` collapses entirely, writing the scripts straight into `out/` rather than `out/.../`.
 
+`ENDOR_VSCODE_ENABLE_PATCH` and `ENDOR_VSCODE_ENABLE_POLICY` choose how `endor-vscode.ps1` and `endor-all.ps1` configure VS Code: patch `product.json`, set VS Code's `ExtensionGalleryServiceUrl` policy, or both. Both are off by default, so without them the scripts leave VS Code alone. Each takes `true`, `false`, `1` or `0`, in any case; any other value makes `generate.ps1` exit non-zero. `ENDOR_VSCODE_POLICY_AUTH` (`github` or `microsoft`) is optional and allowed only with the policy. It has no default: unset, the script sets no sign-in provider (and removes one it set before), so VS Code uses its own default. Read [the comparison](../README.md#vs-code) and [`endor-vscode.ps1`](#endor-vscodeps1) before enabling either. **The policy turns the Extensions Marketplace off for anyone who isn't signed in with an eligible account.**
+
+```powershell
+$env:ENDOR_VSCODE_ENABLE_PATCH  = 'true'       # patch product.json, with a SYSTEM scheduled task
+$env:ENDOR_VSCODE_ENABLE_POLICY = 'true'       # set the ExtensionGalleryServiceUrl policy in HKLM
+$env:ENDOR_VSCODE_POLICY_AUTH   = 'microsoft'  # optional, with the policy: sign in with Entra ID
+```
+
 Re-running `generate.ps1` overwrites the same `out/<namespace>/` directory.
 
 ---
@@ -110,12 +128,17 @@ Each script in `out/<namespace>/` is **fully self-contained** — no external fi
 | `endor-python.ps1` | Team uses Python (pip, uv, poetry) only |
 | `endor-go.ps1` | Team uses Go only |
 | `endor-maven.ps1` | Team uses Java / Maven only |
+| `endor-nuget.ps1` | Team uses .NET / NuGet only |
+| `endor-ruby.ps1` | Team uses Ruby (Bundler, gem) only |
 | `endor-vscode.ps1` | Team uses Microsoft VS Code Stable extensions |
 | `endor-all.ps1` | Team uses multiple ecosystems — single-script deploy |
+| `endor-vscode-disable-patch.ps1`, `endor-vscode-disable-policy.ps1` | Turning off one VS Code method, for example when switching to the other. They run as SYSTEM and need no signed-in user |
 
 
 
-Upload the script file. Ensure it runs as **SYSTEM** — the script detects the logged-in console user internally via `explorer.exe` and writes config files to the correct user profile.
+Upload the script file. Ensure it runs as **SYSTEM** — the script detects the logged-in console user internally via `explorer.exe` and writes config files to the correct user profile. Windows setup's account (`defaultuser0`, during OOBE and Autopilot) doesn't count as a user, so a script that runs before anyone has signed in exits 1 without changing anything; run it again once the user has.
+
+Intune runs platform scripts in 32-bit PowerShell unless "Run script in 64 bit PowerShell Host" is set to Yes. The scripts work either way: `endor-vscode.ps1` finds the 64-bit VS Code install through `ProgramW6432` as well as `ProgramFiles`.
 
 ---
 
@@ -133,13 +156,16 @@ ENDOR_NPM_REGISTRY_URL                    = https://factory.endorlabs.com/v1/nam
 ENDOR_PYPI_URL                            = https://<key-id>:<secret>@factory.endorlabs.com/v1/namespaces/my-team/firewall/pypi/simple/
 POETRY_HTTP_BASIC_ENDOR_FIREWALL_USERNAME = <key-id>
 POETRY_HTTP_BASIC_ENDOR_FIREWALL_PASSWORD = <secret>
+BUNDLE_FACTORY__ENDORLABS__COM            = <attributed-user>:<secret>   (percent-encoded; Bundler reads any BUNDLE_* variable as a setting)
 ```
 
 Config files reference these as `${ENDOR_...}` env var placeholders — the tools expand them at runtime from the process environment.
 
 **Windows advantage over macOS:** `HKCU:\Environment` variables are inherited by every process the user starts — including Makefiles, git hooks, IDE terminals, and scheduled tasks. No shell profile sourcing required. This natively covers the non-interactive context gap.
 
-**Credential rotation**: redeploy the MDM script with new credentials. `HKCU:\Environment` and `pip.ini` (which contains literal credentials) are both updated in place.
+**When the values take effect:** Windows hands each process a copy of the environment when it starts, so anything already running — an open terminal, VS Code, an IDE — keeps the old values until it is restarted. After writing the registry the script broadcasts `WM_SETTINGCHANGE`, so Explorer reloads its environment and apps launched afterwards from the Start menu or taskbar see the new values. That broadcast cannot cross sessions: when the script runs as SYSTEM (the Intune default) the values apply at the developer's **next sign-in**. To make them live immediately, run the script in the user's context instead (Intune: *Run this script using the logged on credentials* = Yes). A new tab inside an already-open terminal host inherits the host's environment unless the host reloads it itself (Windows Terminal 1.18+ does, the VS Code integrated terminal does not). Until the new values are loaded, tools send the old credentials and get a `401`/`403` from the firewall — never a silent bypass.
+
+**Credential rotation**: redeploy the MDM script with new credentials. `HKCU:\Environment` and `pip.ini` (which contains literal credentials) are both updated in place. The same take-effect rules apply: open windows keep the old key until restarted, SYSTEM deployments switch at the next sign-in.
 
 ---
 
@@ -214,7 +240,59 @@ Key behaviour:
 
 ---
 
+### `endor-nuget.ps1`
+
+Writes registry env vars and Endor-managed blocks to:
+
+| File | Covers | Credentials |
+|---|---|---|
+| `%APPDATA%\NuGet\NuGet.Config` | dotnet CLI, NuGet CLI, Visual Studio, Rider — every tool that reads the user-level NuGet config | `%ENDOR_ATTR_USER%` / `%ENDOR_API_SECRET%` env var refs |
+
+The block content and behaviour are identical to the macOS version (see [`bash/README.md`](../bash/README.md#endor-nugetsh)): `<clear />` supersedes every other source, the block is merged *into* the existing section, a pre-existing user `<clear />` is disabled reversibly, `<packageSourceMapping>` gets a `*` → `endor-firewall` block only when the section already exists, and a non-nuget.org source outside the block warns and exits 1.
+
+Windows-specific notes:
+- **Credentials come from `HKCU:\Environment`**, which every user process inherits — Visual Studio and Rider launched from the Start menu included. The macOS gap for IDEs launched outside a shell does not exist here.
+- **`ClearTextPassword` is still used**, not NuGet's encrypted `Password`. Encryption is DPAPI-bound to the user who wrote it; a script running as SYSTEM would produce a value the developer cannot decrypt. The `%VAR%` reference keeps the secret out of the file anyway.
+- **Removal** strips only the Endor blocks, restores a disabled user `<clear />`, keeps every section and never deletes the file. If `<packageSources>` ends up with no item, the dotnet default `nuget.org` entry is put back; nuget.org is never added next to a surviving private feed.
+- **Limits**: a repo-level `nuget.config` overrides the user file for that repo (commit the firewall as the only source there too — snippet in the bash README); `dotnet nuget add source` appends after our block, so a developer-added source is live until the next MDM run.
+
+---
+
+### `endor-ruby.ps1`
+
+Writes the `HKCU:\Environment` variables and Endor-managed blocks to:
+
+| File | Covers | Credentials |
+|---|---|---|
+| `%USERPROFILE%\.bundle\config` | Bundler (`bundle install` / `add` / `update` / `lock`) under every Ruby on the machine (RubyInstaller, uru, …) | `BUNDLE_FACTORY__ENDORLABS__COM` in `HKCU:\Environment` — Bundler reads any `BUNDLE_*` variable as a setting and applies it to every request to that host |
+| `%USERPROFILE%\.gemrc` | `gem install` / `update` / `fetch` under every Ruby (RubyGems ≥ 3.2 reads `%USERPROFILE%\.config\gem\gemrc` only when `.gemrc` is absent, so `.gemrc` is always the file written) | Literal, percent-encoded `user:password` in the source URL — gemrc cannot expand env vars and RubyGems has no other credential channel for downloads |
+
+The block content and behaviour are identical to the macOS version (see [`bash/README.md`](../bash/README.md#endor-rubysh)): the firewall is Bundler's *mirror* for rubygems.org, so Gemfiles and `Gemfile.lock` stay untouched and private `source "…" do` blocks are not redirected; stale Endor lines left by a `bundle config set --global` rewrite are replaced on re-run; a user `fallback_timeout` for rubygems.org is pinned to `0`; a pre-existing rubygems.org mirror or `mirror.all` warns and exits 1. For `gem`, the user's `:sources:` is replaced by the firewall (every source would otherwise be queried), the pre-install file is backed up verbatim to `.gemrc.endor-bak` and restored on removal, a `.gemrc` built from an XDG-only setup or created from scratch is deleted on removal, a disabled private gem server warns and exits 1, and `gem:` / `install:` defaults carrying `--source` / `-s` / `--clear-sources` in the user file, the XDG file or any Ruby's system-wide gemrc (`gem env` → SYSTEM CONFIGURATION DIRECTORY, incl. RubyInstaller's `<drive>:\RubyXX-x64`) warn and exit 1.
+
+Windows differences:
+- **The Bundler credential reaches IDEs.** It is an `HKCU` env var like the others, so Visual Studio Code, RubyMine and build scripts inherit it — the macOS "Dock / IDE gap" of `env.sh` does not exist here. The take-effect rules of the registry env vars apply (new processes only; next sign-in when deployed as SYSTEM).
+- **No root copy of `.gemrc`.** An elevated PowerShell keeps the user's `USERPROFILE`, so there is no `sudo gem install` case; the macOS script's `/var/root/.gemrc` has no Windows equivalent.
+- **Removal** deletes `BUNDLE_FACTORY__ENDORLABS__COM` from `HKCU:\Environment`, strips the Endor keys from `.bundle\config` (user keys kept) and restores or deletes `.gemrc`.
+- **Limits** (same as macOS): a project `.bundle\config` with its own mirror, `BUNDLE_IGNORE_CONFIG`, `gem install -s URL …` / `--config-file` / `--norc` / `GEMRC`, `gem sources --add https://rubygems.org/` until the next MDM run, a `.gem` already in the gem cache, `git:` / `path:` sources.
+
+---
+
 ### `endor-vscode.ps1`
+
+Routes Microsoft VS Code Stable's extension gallery through the firewall, by the
+methods `endor-vscode.ps1` was generated with (see [the comparison](../README.md#vs-code)):
+
+- **The patch** (`ENDOR_VSCODE_ENABLE_PATCH=true`): edits `product.json`, and
+  keeps it edited across VS Code updates.
+- **The policy** (`ENDOR_VSCODE_ENABLE_POLICY=true`): sets VS Code's
+  `ExtensionGalleryServiceUrl` policy.
+
+With neither, the script prints a skip line and changes nothing. Either method
+needs SYSTEM or an elevated administrator; otherwise the script warns and skips
+VS Code. In Intune, set **Run script in 64-bit PowerShell host** to **Yes** if
+you can; the script also works from the default 32-bit host.
+
+#### The patch
 
 Patches Microsoft VS Code Stable's installation-level `product.json`. It sets
 `extensionsGallery.serviceUrl` to:
@@ -234,16 +312,90 @@ The script:
 - Finds system installs in Program Files, User Installer copies under
   `C:\Users\<user>\AppData\Local\Programs\Microsoft VS Code`, and current
   ten-character versioned resource directories.
-- Installs the **Endor VS Code Extension Firewall** scheduled task as SYSTEM.
-  Its `FileSystemWatcher` responds to updater replacements and rescans every
-  minute to recover missed events and discover later installs.
+- Installs the **Endor VS Code Extension Firewall** scheduled task as SYSTEM,
+  at normal priority rather than Task Scheduler's below-normal default, so a
+  busy machine doesn't hold it back during an update.
+  It watches each install, and the folders new installs appear in, and
+  patches a changed `product.json` within about a second. It also rescans
+  every minute, as a backstop. It logs what it changes to
+  `%ProgramData%\Endor Labs\vscode-firewall\worker.log` (rotated at 1 MiB).
 - Modifies only `serviceUrl` and `extensionUrlTemplate`, preserving all other
-  current `product.json` values during updates and credential rotation.
+  current `product.json` values during updates and credential rotation. VS
+  Code reads some of them, such as `target` and `win32VersionedUpdate`, to
+  decide how to update itself.
+
+How VS Code updates, and how the task keeps up:
+
+- Each update installs a new `<commit>\resources\app\product.json`, in a
+  folder named after the first ten characters of the new commit.
+- A **system install** (Program Files) updates in the foreground: VS Code
+  quits, Setup writes the new version, then starts VS Code again a few seconds
+  later. The task patches the new `product.json` before that.
+- A **user install** updates in the background while VS Code runs, then
+  switches over when VS Code restarts. The new `product.json` is patched long
+  before then.
+- After an update, VS Code's updater deletes old version folders and anything
+  else it doesn't recognise in the install folder. The scripts keep nothing of
+  their own there, and the task's reads don't block those deletions.
 
 Run through Intune as SYSTEM. Restart VS Code after initial deployment if it is
 open. Supported scope is Microsoft VS Code Stable native installs only;
 Insiders, VSCodium/Code OSS, Store/packaged variants, and arbitrary portable
 locations are excluded.
+
+#### The policy
+
+> [!IMPORTANT]
+> Once the policy is set, VS Code turns the Extensions Marketplace off until the
+> user signs in with an eligible account. With VS Code's default sign-in
+> provider (GitHub, as of VS Code 1.142), which applies when
+> `ENDOR_VSCODE_POLICY_AUTH` is unset, or with `ENDOR_VSCODE_POLICY_AUTH=github`,
+> that is a GitHub account with a Copilot Business or Enterprise seat, or a
+> GitHub Enterprise account. With `ENDOR_VSCODE_POLICY_AUTH=microsoft`, it is a
+> Microsoft Entra ID work or school account. It doesn't fall back to
+> `product.json`. See [the comparison](../README.md#vs-code).
+
+The script writes `ExtensionGalleryServiceUrl`, and `ExtensionGalleryAuthProvider`
+when `ENDOR_VSCODE_POLICY_AUTH` is set, as `REG_SZ` values in
+`HKLM\SOFTWARE\Policies\Microsoft\VSCode`. That is where the `VSCode.admx` that
+ships with VS Code defines them. It writes the 64-bit registry view, whichever
+PowerShell runs it. Other values under the key are kept. A URL that isn't Endor's,
+or a sign-in provider the script didn't set, is left alone with a warning and
+exit 1. A record in `%ProgramData%\Endor Labs\vscode-policy` (SYSTEM and
+Administrators only) says whether the script created the key and which provider
+it wrote, so removal takes only what Endor set. The record never holds the URL.
+
+If you already manage VS Code with Group Policy, an ADMX-based Intune profile or
+the Intune Settings Catalog, set the URL there instead: whichever writes last
+wins, and Group Policy writes again at every refresh.
+
+The script warns when an installed VS Code is too old for the policy: older than
+1.99, or than 1.137 with `ENDOR_VSCODE_POLICY_AUTH`. With the patch enabled too,
+an old VS Code is only a note for the first, because the patch covers it until
+it's updated.
+
+For defense in depth, block `marketplace.visualstudio.com/_apis` and
+`www.vscode-unpkg.net` at your web gateway, so a session that isn't using the
+firewall can't find or update extensions. This matters with the policy alone:
+`code --install-extension` ignores the policy.
+
+Don't block `*.gallery.vsassets.io` or `*.gallerycdn.vsassets.io`. The firewall
+checks each extension download, then redirects VS Code to those hosts for the
+file, and VS Code reads each extension's manifest and signature from
+`*.gallerycdn.vsassets.io` directly. Blocking either breaks installs and updates
+through the firewall. Because these hosts stay reachable, a `.vsix` downloaded
+by hand can still be installed.
+
+#### A method left by an earlier deployment
+
+`endor-vscode.ps1` never removes a method it wasn't generated with: that would
+turn the firewall off. If the patch (the scheduled task, the worker, or an Endor
+URL in a `product.json`) or the policy (an Endor URL in the registry) is still in
+place from an earlier deployment, the script leaves it, warns and exits 1. To
+clear the warning, regenerate with that method's variable to keep it, or remove
+it with `endor-vscode-disable-patch.ps1` or `endor-vscode-disable-policy.ps1`.
+See [Switching methods](../README.md#switching-methods-and-turning-one-off) for
+the order that keeps the firewall on.
 
 ---
 
@@ -261,6 +413,11 @@ To change what gets written to a config file on target machines, edit the releva
 | `../shared/blocks/goenv.txt` | `%APPDATA%\go\env` |
 | `../shared/blocks/mavensettings_server.txt` | `%USERPROFILE%\.m2\settings.xml` `<server>` entry |
 | `../shared/blocks/mavensettings_mirror.txt` | `%USERPROFILE%\.m2\settings.xml` `<mirror>` entry |
+| `../shared/blocks/nugetconfig_sources.txt` | `%APPDATA%\NuGet\NuGet.Config` → `<packageSources>` |
+| `../shared/blocks/nugetconfig_credentials.txt` | `%APPDATA%\NuGet\NuGet.Config` → `<packageSourceCredentials>` |
+| `../shared/blocks/nugetconfig_sourcemapping.txt` | `%APPDATA%\NuGet\NuGet.Config` → `<packageSourceMapping>` (only when the section exists) |
+| `../shared/blocks/bundleconfig.txt` | `%USERPROFILE%\.bundle\config` |
+| `../shared/blocks/gemrc.txt` | `%USERPROFILE%\.gemrc` |
 
 To change orchestration logic (which files get written, in what order), edit the relevant `templates/*.ps1` file directly.
 
@@ -271,7 +428,7 @@ Both support the same placeholder syntax as the macOS version:
 | `{{PLACEHOLDER}}` | Generation time by `generate.ps1` | Values baked into the config file (e.g. registry host) |
 | `${ENDOR_VAR}` | Runtime by the tool reading the config file | Credential values — resolved from registry env vars |
 
-Available placeholders: `{{API_KEY_ID}}`, `{{API_SECRET}}`, `{{NPM_REGISTRY_URL}}`, `{{NPM_REGISTRY_HOST}}`, `{{NPM_AUTH_B64}}`, `{{PYPI_URL}}`, `{{PIP_INDEX_URL}}`, `{{TRUSTED_HOST}}`, `{{GO_PROXY_URL}}`, `{{MAVEN_REGISTRY_URL}}`, `{{VSCODE_SERVICE_URL}}`, `{{NAMESPACE}}`, `{{FQDN}}`
+Available placeholders: `{{API_KEY_ID}}`, `{{API_SECRET}}`, `{{NPM_REGISTRY_URL}}`, `{{NPM_REGISTRY_HOST}}`, `{{NPM_AUTH_B64}}`, `{{PYPI_URL}}`, `{{PIP_INDEX_URL}}`, `{{TRUSTED_HOST}}`, `{{GO_PROXY_URL}}`, `{{MAVEN_REGISTRY_URL}}`, `{{NUGET_SOURCE_URL}}`, `{{VSCODE_SERVICE_URL}}`, `{{NAMESPACE}}`, `{{FQDN}}`, and `{{ATTR_USER}}` (filled at install time by the templates that support it)
 
 ---
 
@@ -317,10 +474,14 @@ Useful for validating what the script will do before deploying to devices.
 
 Deploy `endor-remove.ps1` to strip all Endor configuration from a machine. It:
 
-- Removes the sentinel block from `.npmrc`, `.yarnrc.yml`, `pip.ini`, `uv.toml`, the go env file, and `.m2\settings.xml`
-- Deletes all `ENDOR_*` and `POETRY_HTTP_BASIC_ENDOR_FIREWALL_*` keys from `HKCU:\Environment`
+- Removes the sentinel block from `.npmrc`, `.yarnrc.yml`, `pip.ini`, `uv.toml`, the go env file, `.m2\settings.xml`, `NuGet.Config` and `.bundle\config`; restores `.gemrc` from `.gemrc.endor-bak` (or deletes it if Endor created it)
+- Deletes all `ENDOR_*`, `POETRY_HTTP_BASIC_ENDOR_FIREWALL_*` and `BUNDLE_<FIREWALL_HOST>` keys from `HKCU:\Environment`
 - Stops and removes the VS Code scheduled task, then restores the stable defaults for the two managed gallery properties
+- Removes Endor's values from `HKLM\SOFTWARE\Policies\Microsoft\VSCode`, and the key if `endor-vscode.ps1` created it and nothing else is in it. If the machine has no record of setting the URL, it warns: Group Policy or Intune may set it again
 - Deletes config files that are empty after block removal
+
+To remove only one VS Code method, deploy `endor-vscode-disable-patch.ps1` or
+`endor-vscode-disable-policy.ps1` instead.
 
 ```powershell
 .\endor-remove.ps1 -DryRun   # preview first
@@ -337,7 +498,12 @@ Deploy `endor-remove.ps1` to strip all Endor configuration from a machine. It:
 | `pip.ini` | Contains credentials in the `index-url`. File is ACL-restricted to owner. Credentials may appear in pip debug logs (`pip install -v`). pip cannot use env var references. |
 | `.npmrc`, `.yarnrc.yml`, `uv.toml` | Contain `${VAR}` references only — no credentials baked in. |
 | `.m2\settings.xml` | Contains `${env.*}` references only — no credentials baked in. ACL-restricted to owner. |
+| `NuGet.Config` | Contains `%ENDOR_*%` references only — no credentials baked in. ACL-restricted to owner. |
+| `.bundle\config` | Mirror keys only — no credentials baked in (the credential is the `BUNDLE_<HOST>` registry var). ACL-restricted to owner. |
+| `.gemrc` | Contains credentials in the source URL (gem cannot use env var references). ACL-restricted to owner; `gem sources`, `gem env` and `gem install -V` print it. |
 | VS Code `product.json` | Contains the authenticated `_ak/<token>` gallery URL and is readable by local users because VS Code must consume it. |
 | `%ProgramData%\Endor Labs\vscode-firewall` | ACL-restricted to SYSTEM and Administrators; contains the remediation worker. |
+| `HKLM\SOFTWARE\Policies\Microsoft\VSCode` | Contains the authenticated `_ak/<token>` gallery URL and is readable by local users, like every policy key. |
+| `%ProgramData%\Endor Labs\vscode-policy` | ACL-restricted to SYSTEM and Administrators. Records whether the script created the policy key and which sign-in provider it wrote; never the URL. |
 | API secret in MDM | Generated scripts contain the API key and secret in plaintext (used to write registry env vars). Restrict access to the Intune policy and the generated `out/` directory. |
 | `out/` directory | Add to `.gitignore`. Do not commit generated scripts to source control. |

@@ -44,6 +44,18 @@ jobs:
           done < <(find . -name '*.sh' -not -path './.git/*' -not -path '*/out/*' -print0)
           exit "$fail"
 
+      # The VS Code worker is a heredoc inside templates/vscode.sh, so the step above sees it
+      # only as a string. Extract it and lint it as the script the installer writes.
+      - name: shellcheck (VS Code worker)
+        run: |
+          set -euo pipefail
+          worker=$(mktemp)
+          sed -n "/^IFS= read -r -d '' _VSCODE_WORKER_CONTENT/,/^ENDOR_VSCODE_WORKER$/p" \
+            package-firewall/bash/templates/vscode.sh | sed '1d;$d' > "$worker"
+          test -s "$worker"
+          shellcheck --severity=warning "$worker"
+          bash -n "$worker"
+
       - name: bash -n (all shell files, incl. generated examples)
         run: |
           set -uo pipefail
@@ -196,9 +208,38 @@ jobs:
           expected_url='https://factory.endorlabs.com/v1/namespaces/ci-smoke/firewall/vscode/_ak/Y2ktc21va2Uta2V5LWlkOmNpLXNtb2tlLXNlY3JldA'
           test -f "$vscode_script"
           grep -qF "$expected_url" "$vscode_script"
+          for key in StartInterval StandardOutPath WatchPaths; do
+            grep -qF "<key>$key</key>" "$vscode_script"
+          done
+          # Linux: the timer and the dpkg hook back up the path unit.
+          for line in "OnUnitInactiveSec=1min" "PathChanged=/usr/share/code/resources/app" "post-invoke="; do
+            grep -qF "$line" "$vscode_script"
+          done
           for f in "${files[@]}"; do
             bash -n "$f"
             echo "ok: $f"
+          done
+          # Both VS Code methods, with a sign-in provider.
+          ENDOR_NAMESPACE=ci-smoke-policy ENDOR_VSCODE_ENABLE_PATCH=true ENDOR_VSCODE_ENABLE_POLICY=true \
+            ENDOR_VSCODE_POLICY_AUTH=microsoft bash package-firewall/bash/generate.sh
+          policy_script=package-firewall/bash/out/ci-smoke-policy/endor-vscode.sh
+          for line in "_VSCODE_ENABLE_PATCH='1'" "_VSCODE_ENABLE_POLICY='1'" "_VSCODE_POLICY_AUTH='microsoft'"; do
+            grep -qxF "$line" "$policy_script"
+          done
+          grep -qxF '# >>> endor-vscode-remove' package-firewall/bash/out/ci-smoke-policy/endor-remove.sh
+          for method in patch policy; do
+            test -x "package-firewall/bash/out/ci-smoke-policy/endor-vscode-disable-$method.sh"
+            grep -qxF "_vscode_remove_scope='$method'" "package-firewall/bash/out/ci-smoke-policy/endor-vscode-disable-$method.sh"
+          done
+          # The macOS profile and property list: well-formed, readable as plists, owner-only.
+          for f in package-firewall/bash/out/ci-smoke-policy/endor-vscode.mobileconfig \
+              package-firewall/bash/out/ci-smoke-policy/endor-vscode-policy.plist; do
+            python3 -I -c 'import plistlib, sys; plistlib.load(open(sys.argv[1], "rb"))' "$f"
+            test "$(stat -c %a "$f")" = 600
+            if grep -qF '{{' "$f"; then echo "placeholder left in $f"; exit 1; fi
+          done
+          for f in package-firewall/bash/out/ci-smoke-policy/*.sh; do
+            bash -n "$f"
           done
 
       - name: Generate PowerShell scripts and parse-check output
@@ -211,7 +252,7 @@ jobs:
           # separators differ across platforms.
           $files = @(Get-ChildItem -Path package-firewall/powershell -Recurse -Filter *.ps1 |
             Where-Object { $_.FullName -like '*ci-smoke*' })
-          if ($files.Count -lt 7) { Write-Error "expected at least 7 generated scripts, got $($files.Count)" }
+          if ($files.Count -lt 8) { Write-Error "expected at least 8 generated scripts, got $($files.Count)" }
           $vscodeScript = 'package-firewall/powershell/out/ci-smoke/endor-vscode.ps1'
           $expectedUrl = 'https://factory.endorlabs.com/v1/namespaces/ci-smoke/firewall/vscode/_ak/Y2ktc21va2Uta2V5LWlkOmNpLXNtb2tlLXNlY3JldA'
           if (-not (Test-Path $vscodeScript)) { Write-Error 'missing generated endor-vscode.ps1' }
@@ -230,6 +271,30 @@ jobs:
             }
           }
           if ($bad -gt 0) { Write-Error "$bad generated file(s) with parse errors" }
+          # Both VS Code methods, with a sign-in provider.
+          $env:ENDOR_NAMESPACE = 'ci-smoke-policy'
+          $env:ENDOR_VSCODE_ENABLE_PATCH = 'true'
+          $env:ENDOR_VSCODE_ENABLE_POLICY = 'true'
+          $env:ENDOR_VSCODE_POLICY_AUTH = 'microsoft'
+          & ./package-firewall/powershell/generate.ps1
+          $policyScript = Get-Content -Raw 'package-firewall/powershell/out/ci-smoke-policy/endor-vscode.ps1'
+          foreach ($line in "`$_vscodeEnablePatch = '1'", "`$_vscodeEnablePolicy = '1'", "`$_vscodePolicyAuth = 'microsoft'") {
+            if (-not $policyScript.Contains($line)) { Write-Error "generated endor-vscode.ps1 lacks: $line" }
+          }
+          if (-not (Get-Content -Raw 'package-firewall/powershell/out/ci-smoke-policy/endor-remove.ps1').Contains('# >>> endor-vscode-remove')) {
+            Write-Error 'generated endor-remove.ps1 has no VS Code section markers'
+          }
+          foreach ($method in 'patch', 'policy') {
+            $disable = "package-firewall/powershell/out/ci-smoke-policy/endor-vscode-disable-$method.ps1"
+            if (-not (Get-Content -Raw $disable).Contains("`$_vscodeRemoveScope = '$method'")) {
+              Write-Error "generated $disable is missing or has the wrong scope"
+            }
+          }
+          foreach ($f in Get-ChildItem 'package-firewall/powershell/out/ci-smoke-policy' -Filter *.ps1) {
+            $tokens = $null; $errors = $null
+            [System.Management.Automation.Language.Parser]::ParseFile($f.FullName, [ref]$tokens, [ref]$errors) | Out-Null
+            if ($errors.Count -gt 0) { Write-Error "PARSE ERROR: $($f.FullName): $($errors[0].Message)" }
+          }
 
   # The agent-governance suite: bootstrap behavior under a stubbed curl, the
   # examples/ sync check, embedded-hook syntax, and the CRLF armor on the Claude
@@ -269,6 +334,17 @@ jobs:
             echo "No package-firewall/tests directory on this branch yet - skipping."
           fi
 
+      # Jamf Pro runs a script with launchd's environment: PATH /usr/bin:/bin:/usr/sbin:/sbin, so
+      # #!/usr/bin/env bash is /bin/bash 3.2, and no HOME or locale. Run the VS Code suites in it.
+      - name: Run the VS Code suites in Jamf's environment
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          cd package-firewall/tests
+          for suite in test-vscode.sh test-vscode-policy.sh; do
+            env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin /bin/bash "./$suite"
+          done
+
   tests-windows:
     name: Tests (windows-latest)
     runs-on: windows-latest
@@ -284,4 +360,16 @@ jobs:
             exit $LASTEXITCODE
           } else {
             Write-Host 'No package-firewall/tests directory on this branch yet - skipping.'
+          }
+
+      # Intune runs scripts in 32-bit Windows PowerShell 5.1 unless told otherwise, where
+      # ProgramFiles is the x86 folder and the registry is the 32-bit view. Run the VS Code suites
+      # there too.
+      - name: Run the VS Code PowerShell tests in 32-bit Windows PowerShell
+        shell: pwsh
+        run: |
+          foreach ($suite in 'test-vscode.ps1', 'test-vscode-policy.ps1') {
+            & "$env:SystemRoot\SysWOW64\WindowsPowerShell\v1.0\powershell.exe" -NoProfile `
+              -ExecutionPolicy Bypass -File "package-firewall/tests/$suite"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
           }

@@ -6,7 +6,7 @@ Write-Host '[endor] -- VS Code extension firewall ------------------------------
 
 $_vscodeWorkerContent = @'
 param(
-    [ValidateSet('Once', 'Watch', 'Restore')]
+    [ValidateSet('Once', 'Watch', 'Restore', 'Inventory')]
     [string]$Mode = 'Once',
     [switch]$DryRun
 )
@@ -15,18 +15,51 @@ $ErrorActionPreference = 'Stop'
 $FirewallUrl = '{{VSCODE_SERVICE_URL}}'
 $DefaultServiceUrl = 'https://marketplace.visualstudio.com/_apis/public/gallery'
 $DefaultExtensionUrlTemplate = 'https://www.vscode-unpkg.net/_gallery/{publisher}/{name}/latest'
+# Watch mode logs what it changes, and what goes wrong, next to the worker.
+$LogPath = $null
+
+function Write-Log {
+    param([string]$Message)
+    if (-not $LogPath) { return }
+    try {
+        $log = Get-Item -LiteralPath $LogPath -ErrorAction SilentlyContinue
+        if ($log -and $log.Length -gt 1MB) {
+            Move-Item -LiteralPath $LogPath -Destination "$LogPath.1" -Force
+        }
+        [System.IO.File]::AppendAllText($LogPath,
+            ('{0:yyyy-MM-ddTHH:mm:ss.fffZ} {1}{2}' -f [DateTime]::UtcNow, $Message, [Environment]::NewLine))
+    } catch {
+    }
+}
+
+function Write-Change {
+    param([string]$Message)
+    Write-Host $Message
+    Write-Log $Message
+}
+
+# Failures to patch or restore one file don't end the run, or the watcher loop: the caller sees
+# the exit code instead.
+function Write-Problem {
+    param([string]$Message)
+    Write-Log $Message
+    Write-Error $Message -ErrorAction Continue
+}
 
 function Get-InstallRoots {
     $roots = [System.Collections.Generic.List[string]]::new()
     $systemRoots = @()
-    if ($env:ProgramFiles) {
-        $systemRoots += Join-Path $env:ProgramFiles 'Microsoft VS Code'
-    }
-    if (${env:ProgramFiles(x86)}) {
-        $systemRoots += Join-Path ${env:ProgramFiles(x86)} 'Microsoft VS Code'
+    # 32-bit PowerShell, which Intune uses by default, sees the x86 folder as ProgramFiles.
+    # ProgramW6432 is the 64-bit folder whichever PowerShell runs this.
+    foreach ($programFiles in @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if ($programFiles) {
+            $systemRoots += Join-Path $programFiles 'Microsoft VS Code'
+        }
     }
     foreach ($root in $systemRoots) {
-        if ($root -and (Test-Path -LiteralPath $root)) { $roots.Add($root) }
+        if ($root -and (Test-Path -LiteralPath $root) -and -not $roots.Contains($root)) {
+            $roots.Add($root)
+        }
     }
 
     $usersRoot = Join-Path $env:SystemDrive 'Users'
@@ -60,9 +93,16 @@ function Get-ProductFiles {
     $files | Select-Object -Unique
 }
 
+# Shares delete access, so a read never stops VS Code's updater deleting an old version folder.
 function Read-ProductJson {
     param([string]$FilePath)
-    Get-Content -LiteralPath $FilePath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+    $stream = [System.IO.File]::Open($FilePath, 'Open', 'Read', 'ReadWrite, Delete')
+    try {
+        $reader = [System.IO.StreamReader]::new($stream, [System.Text.UTF8Encoding]::new($false), $true)
+        $reader.ReadToEnd() | ConvertFrom-Json -ErrorAction Stop
+    } finally {
+        $stream.Dispose()
+    }
 }
 
 function Get-ServiceUrl {
@@ -131,12 +171,15 @@ function Write-Utf8NoBom {
     [System.IO.File]::WriteAllText($FilePath, $Content, [System.Text.UTF8Encoding]::new($false))
 }
 
+# After an update, VS Code's updater deletes the old version folder, sometimes during a pass. A
+# file that has gone is skipped, not reported.
 function Invoke-PatchOne {
     param([string]$FilePath)
     try {
         $product = Read-ProductJson $FilePath
     } catch {
-        Write-Error "[endor-vscode] refusing to modify invalid JSON: $FilePath : $_"
+        if (-not (Test-Path -LiteralPath $FilePath)) { return $true }
+        Write-Problem "[endor-vscode] refusing to modify invalid JSON: $FilePath : $_"
         return $false
     }
 
@@ -168,11 +211,12 @@ function Invoke-PatchOne {
         Remove-Item -LiteralPath $replaceBackup -Force -ErrorAction SilentlyContinue
     } catch {
         Remove-Item -LiteralPath $tempPath, $replaceBackup -Force -ErrorAction SilentlyContinue
-        Write-Error "[endor-vscode] failed to patch $FilePath : $_"
+        if (-not (Test-Path -LiteralPath $FilePath)) { return $true }
+        Write-Problem "[endor-vscode] failed to patch $FilePath : $_"
         return $false
     }
 
-    Write-Host "[endor-vscode] configured: $FilePath"
+    Write-Change "[endor-vscode] configured: $FilePath"
     $true
 }
 
@@ -194,7 +238,8 @@ function Invoke-RestoreOne {
     try {
         $product = Read-ProductJson $FilePath
     } catch {
-        Write-Error "[endor-vscode] refusing to modify invalid JSON: $FilePath : $_"
+        if (-not (Test-Path -LiteralPath $FilePath)) { return $true }
+        Write-Problem "[endor-vscode] refusing to modify invalid JSON: $FilePath : $_"
         return $false
     }
 
@@ -222,11 +267,12 @@ function Invoke-RestoreOne {
         [System.IO.File]::Replace($tempPath, $FilePath, $replaceBackup, $true)
         if ($acl) { Set-Acl -LiteralPath $FilePath -AclObject $acl }
         Remove-Item -LiteralPath $replaceBackup -Force -ErrorAction SilentlyContinue
-        Write-Host "[endor-vscode] restored default gallery settings: $FilePath"
+        Write-Change "[endor-vscode] restored default gallery settings: $FilePath"
         return $true
     } catch {
         Remove-Item -LiteralPath $tempPath, $replaceBackup -Force -ErrorAction SilentlyContinue
-        Write-Error "[endor-vscode] failed to restore $FilePath : $_"
+        if (-not (Test-Path -LiteralPath $FilePath)) { return $true }
+        Write-Problem "[endor-vscode] failed to restore $FilePath : $_"
         return $false
     }
 }
@@ -244,30 +290,133 @@ function Invoke-RestoreAll {
     $ok
 }
 
-function Watch-Products {
-    while ($true) {
-        $signal = [System.Threading.AutoResetEvent]::new($false)
-        $watchers = [System.Collections.Generic.List[System.IO.FileSystemWatcher]]::new()
-        foreach ($root in @(Get-InstallRoots)) {
-            try {
-                $watcher = [System.IO.FileSystemWatcher]::new($root)
-                $watcher.IncludeSubdirectories = $true
-                $watcher.NotifyFilter = [IO.NotifyFilters]'FileName, DirectoryName, LastWrite'
-                $watcher.add_Changed({ param($sender, $eventArgs) [void]$signal.Set() })
-                $watcher.add_Created({ param($sender, $eventArgs) [void]$signal.Set() })
-                $watcher.add_Deleted({ param($sender, $eventArgs) [void]$signal.Set() })
-                $watcher.add_Renamed({ param($sender, $eventArgs) [void]$signal.Set() })
-                $watcher.EnableRaisingEvents = $true
-                $watchers.Add($watcher)
-            } catch {
-                Write-Warning "[endor-vscode] could not watch $root : $_"
-            }
+# Folders in which a new install's 'Microsoft VS Code' folder appears.
+function Get-InstallParents {
+    $parents = [System.Collections.Generic.List[string]]::new()
+    foreach ($programFiles in @($env:ProgramW6432, $env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+        if ($programFiles -and (Test-Path -LiteralPath $programFiles) -and -not $parents.Contains($programFiles)) {
+            $parents.Add($programFiles)
         }
-        [void]$signal.WaitOne([TimeSpan]::FromMinutes(1))
-        Start-Sleep -Seconds 2
-        foreach ($watcher in $watchers) { $watcher.Dispose() }
-        $signal.Dispose()
-        $null = Invoke-PatchAll
+    }
+    $usersRoot = Join-Path $env:SystemDrive 'Users'
+    if (Test-Path -LiteralPath $usersRoot) {
+        foreach ($profile in @(Get-ChildItem -LiteralPath $usersRoot -Directory -ErrorAction SilentlyContinue)) {
+            $programs = Join-Path $profile.FullName 'AppData\Local\Programs'
+            if (Test-Path -LiteralPath $programs) { $parents.Add($programs) }
+        }
+    }
+    $parents
+}
+
+# Events go to PowerShell's event queue. A script block added as a .NET event handler would run on
+# a thread pool thread with no runspace, which ends the process.
+function New-Watcher {
+    param([string]$Path, [bool]$Recursive, [string]$Filter, [int]$Index)
+    $watcher = [System.IO.FileSystemWatcher]::new($Path)
+    $watcher.IncludeSubdirectories = $Recursive
+    if ($Filter) { $watcher.Filter = $Filter }
+    $watcher.InternalBufferSize = 65536
+    $watcher.NotifyFilter = [IO.NotifyFilters]'FileName, DirectoryName, LastWrite'
+    foreach ($name in 'Changed', 'Created', 'Deleted', 'Renamed', 'Error') {
+        $null = Register-ObjectEvent -InputObject $watcher -EventName $name `
+            -SourceIdentifier "EndorVSCode.$Index.$name"
+    }
+    $watcher.EnableRaisingEvents = $true
+    $watcher
+}
+
+function Stop-Watchers {
+    param([object[]]$Watchers)
+    Get-EventSubscriber | Where-Object SourceIdentifier -like 'EndorVSCode.*' |
+        ForEach-Object { Unregister-Event -SubscriptionId $_.SubscriptionId }
+    foreach ($watcher in $Watchers) { $watcher.Dispose() }
+    Get-Event | Where-Object SourceIdentifier -like 'EndorVSCode.*' | Remove-Event
+}
+
+# Takes the queued watcher events. Returns how many there were, and whether any was an Error
+# (a buffer overflow, or a watched folder that went away).
+function Receive-WatcherEvents {
+    $queued = @(Get-Event | Where-Object SourceIdentifier -like 'EndorVSCode.*')
+    foreach ($id in @($queued | ForEach-Object SourceIdentifier | Select-Object -Unique)) {
+        Remove-Event -SourceIdentifier $id -ErrorAction SilentlyContinue
+    }
+    [PSCustomObject]@{
+        Count = $queued.Count
+        Error = @($queued | Where-Object SourceIdentifier -like '*.Error').Count -gt 0
+    }
+}
+
+# Watches each install recursively, and the folders new installs appear in. A system install
+# updates in the foreground: Setup writes a new <commit>\resources\app\product.json, then starts
+# VS Code a few seconds later. So a change is patched once 250 ms pass with no further events, and
+# never later than 1 s after the first one, however long Setup keeps writing. Events that arrive
+# during a pass stay queued and start the next one. Every RescanSeconds it patches regardless.
+function Watch-Products {
+    $rescanSeconds = 60
+    if ($env:ENDOR_VSCODE_RESCAN_SECONDS -match '^[1-9][0-9]{0,4}$') {
+        $rescanSeconds = [int]$env:ENDOR_VSCODE_RESCAN_SECONDS
+    }
+    $watchers = @()
+    $layout = $null
+    $rebuild = $true
+    $retries = 0
+    Write-Log '[endor-vscode] watcher started'
+    while ($true) {
+        $roots = @(Get-InstallRoots)
+        $parents = @(Get-InstallParents)
+        $current = ($roots -join ';') + '|' + ($parents -join ';')
+        if ($rebuild -or $current -ne $layout) {
+            Stop-Watchers $watchers
+            $watchers = @()
+            $index = 0
+            foreach ($root in $roots) {
+                try {
+                    $watchers += New-Watcher -Path $root -Recursive $true -Index $index
+                } catch {
+                    Write-Log "[endor-vscode] could not watch $root : $_"
+                }
+                $index++
+            }
+            foreach ($parent in $parents) {
+                try {
+                    $watchers += New-Watcher -Path $parent -Recursive $false -Filter 'Microsoft VS Code' -Index $index
+                } catch {
+                    Write-Log "[endor-vscode] could not watch $parent : $_"
+                }
+                $index++
+            }
+            if ($current -ne $layout) {
+                Write-Log "[endor-vscode] watching $($roots.Count) install(s) and $($parents.Count) folder(s) for new installs"
+            }
+            $layout = $current
+            $rebuild = $false
+        }
+
+        # Retry a failed pass (a file Setup still has open, say) after 2 s, for up to a minute.
+        $timeout = $rescanSeconds
+        if (Invoke-PatchAll) {
+            $retries = 0
+        } elseif ($retries -lt 30) {
+            $retries++
+            $timeout = 2
+        }
+
+        if (-not (Wait-Event -Timeout $timeout)) { continue }
+        $started = [DateTime]::UtcNow
+        $lastSeen = $started
+        while ($true) {
+            $received = Receive-WatcherEvents
+            if ($received.Count) { $lastSeen = [DateTime]::UtcNow }
+            if ($received.Error) {
+                Write-Log '[endor-vscode] a watcher reported an error; watching again'
+                $rebuild = $true
+            }
+            $now = [DateTime]::UtcNow
+            if (($now - $lastSeen).TotalMilliseconds -ge 250 -or ($now - $started).TotalMilliseconds -ge 1000) {
+                break
+            }
+            Start-Sleep -Milliseconds 50
+        }
     }
 }
 
@@ -278,12 +427,40 @@ switch ($Mode) {
     'Restore' {
         if (-not (Invoke-RestoreAll)) { exit 1 }
     }
+    # Read-only: each install's product.json, its version, and whether it carries the patch.
+    'Inventory' {
+        foreach ($file in @(Get-ProductFiles)) {
+            $version = ''
+            $managed = $false
+            try { $version = [string](Read-ProductJson (Join-Path (Split-Path $file) 'package.json')).version } catch { }
+            try { $managed = [bool](Test-ProductManaged (Read-ProductJson $file)) } catch { }
+            [PSCustomObject]@{ Path = $file; Version = $version; Managed = $managed }
+        }
+    }
     'Watch' {
-        $null = Invoke-PatchAll
+        $LogPath = Join-Path $PSScriptRoot 'worker.log'
         Watch-Products
     }
 }
 '@
+
+# -- Which methods this script applies --
+# Chosen when the script was generated; powershell/README.md compares them:
+#   ENDOR_VSCODE_ENABLE_PATCH   patch product.json and keep it patched (a SYSTEM scheduled task)
+#   ENDOR_VSCODE_ENABLE_POLICY  set VS Code's ExtensionGalleryServiceUrl policy in HKLM
+# This script never removes a method that isn't enabled, because that would turn the firewall
+# off. When an earlier deployment left one in place, it says so and exits non-zero.
+$_vscodeServiceUrl = '{{VSCODE_SERVICE_URL}}'
+$_vscodeEnablePatch = '{{VSCODE_ENABLE_PATCH}}'
+$_vscodeEnablePolicy = '{{VSCODE_ENABLE_POLICY}}'
+$_vscodePolicyAuth = '{{VSCODE_POLICY_AUTH}}'
+# A generator that predates the two flags, such as the one on docs.endorlabs.com, leaves their
+# placeholders in place. Its scripts behave as they always did: the patch, no policy, and no
+# warnings about one.
+$_vscodeLegacy = $_vscodeEnablePatch -cnotin '0', '1'
+if ($_vscodeLegacy) { $_vscodeEnablePatch = '1' }
+if ($_vscodeEnablePolicy -cne '1') { $_vscodeEnablePolicy = '0' }
+if ($_vscodePolicyAuth -cnotin 'github', 'microsoft') { $_vscodePolicyAuth = '' }
 
 $_vscodeStateRoot = if ($env:ENDOR_VSCODE_STATE_DIR) {
     $env:ENDOR_VSCODE_STATE_DIR
@@ -291,50 +468,278 @@ $_vscodeStateRoot = if ($env:ENDOR_VSCODE_STATE_DIR) {
     Join-Path $env:ProgramData 'Endor Labs\vscode-firewall'
 }
 $_vscodeWorkerPath = Join-Path $_vscodeStateRoot 'worker.ps1'
+$_vscodeTaskName = 'Endor VS Code Extension Firewall'
+$_vscodeOnWindows = $env:OS -eq 'Windows_NT'
+# The policy is in HKLM's 64-bit view, which 32-bit PowerShell (Intune's default) reaches only
+# through OpenBaseKey. ENDOR_VSCODE_POLICY_KEY and ENDOR_VSCODE_POLICY_STATE_DIR are for tests:
+# the first names a key under HKCU to use instead.
+$_vscodePolicyHive = 'LocalMachine'
+$_vscodePolicyKey = 'SOFTWARE\Policies\Microsoft\VSCode'
+if ($env:ENDOR_VSCODE_POLICY_KEY) {
+    $_vscodePolicyHive = 'CurrentUser'
+    $_vscodePolicyKey = $env:ENDOR_VSCODE_POLICY_KEY
+}
+$_vscodePolicyName = $(if ($_vscodePolicyHive -eq 'LocalMachine') { 'HKLM\' } else { 'HKCU\' }) + $_vscodePolicyKey
+$_vscodePolicyState = if ($env:ENDOR_VSCODE_POLICY_STATE_DIR) {
+    $env:ENDOR_VSCODE_POLICY_STATE_DIR
+} else {
+    Join-Path $env:ProgramData 'Endor Labs\vscode-policy'
+}
+$_vscodeDone = $false
+$_vscodeSkip = $false
 
-if ($DryRun) {
+if ($_vscodeEnablePatch -eq '0' -and $_vscodeEnablePolicy -eq '0') {
+    Write-Host '[endor] skip: no VS Code method is enabled in this script.'
+    Write-Host '[endor]   To enable one, regenerate with ENDOR_VSCODE_ENABLE_PATCH=true or ENDOR_VSCODE_ENABLE_POLICY=true (see powershell/README.md).'
+} elseif (-not $_vscodeLegacy -and -not $DryRun -and $_vscodeOnWindows -and
+        -not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    # Both methods write to Program Files or HKLM. Run as SYSTEM (Intune's default) or elevated.
+    Write-Warning '[endor] the VS Code firewall needs SYSTEM or an elevated administrator; skipping it.'
+    $EndorWarned = $true
+    $_vscodeSkip = $true
+}
+
+# The installs, their versions, and whether product.json carries the patch: for the policy's
+# version checks, and to spot a patch left over when the patch isn't enabled. The worker knows
+# where VS Code installs, so ask a temporary copy of it. The copy doesn't need the URL, so it
+# doesn't get the credential either.
+$_vscodeInstalls = @()
+if (-not $_vscodeSkip -and -not $_vscodeLegacy -and ($_vscodeEnablePolicy -eq '1' -or $_vscodeEnablePatch -eq '0')) {
     $_vscodeTempWorker = Join-Path ([IO.Path]::GetTempPath()) "endor-vscode-$([Guid]::NewGuid().ToString('N')).ps1"
-    [IO.File]::WriteAllText($_vscodeTempWorker, $_vscodeWorkerContent, [Text.UTF8Encoding]::new($false))
     try {
-        & $_vscodeTempWorker -Mode Once -DryRun
-        if ($LASTEXITCODE) { $EndorWarned = $true }
+        [IO.File]::WriteAllText($_vscodeTempWorker, $_vscodeWorkerContent.Replace($_vscodeServiceUrl, ''),
+            [Text.UTF8Encoding]::new($false))
+        $_vscodeInstalls = @(& $_vscodeTempWorker -Mode Inventory)
+    } catch {
+        Write-Warning "[endor] could not list the VS Code installs: $_"
     } finally {
         Remove-Item -LiteralPath $_vscodeTempWorker -Force -ErrorAction SilentlyContinue
     }
-    Write-Host '[dry-run]   action : INSTALL VS Code update remediation scheduled task'
-} else {
-    New-Item -ItemType Directory -Path $_vscodeStateRoot -Force | Out-Null
-    [IO.File]::WriteAllText($_vscodeWorkerPath, $_vscodeWorkerContent, [Text.UTF8Encoding]::new($false))
-    if ($env:OS -eq 'Windows_NT') {
-        & icacls.exe $_vscodeStateRoot /inheritance:r /grant:r `
-            '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+}
+
+# -- The product.json patch --
+# A patch left by an earlier deployment keeps working when this script doesn't enable it, so the
+# admin decides: keep it, or remove it.
+if (-not $_vscodeSkip -and $_vscodeEnablePatch -eq '0') {
+    $_vscodeLeft = $null
+    if ($_vscodeOnWindows -and (Get-ScheduledTask -TaskName $_vscodeTaskName -ErrorAction SilentlyContinue)) {
+        $_vscodeLeft = "the '$_vscodeTaskName' scheduled task"
+    } elseif (Test-Path -LiteralPath $_vscodeWorkerPath) {
+        $_vscodeLeft = $_vscodeWorkerPath
+    } else {
+        $_vscodeLeft = @($_vscodeInstalls | Where-Object Managed | ForEach-Object Path) | Select-Object -First 1
     }
+    if ($_vscodeLeft) {
+        Write-Warning "[endor] the VS Code product.json patch from an earlier deployment is still installed ($_vscodeLeft)."
+        Write-Warning "[endor]   This script doesn't enable it. Regenerate with ENDOR_VSCODE_ENABLE_PATCH=true to keep it, or run endor-vscode-disable-patch.ps1 (or endor-remove.ps1) to remove it."
+        $EndorWarned = $true
+    }
+}
 
-    & $_vscodeWorkerPath -Mode Once
-    if ($LASTEXITCODE) { $EndorWarned = $true }
-
-    if ($env:ENDOR_VSCODE_SKIP_WATCHER -ne '1') {
+if (-not $_vscodeSkip -and $_vscodeEnablePatch -eq '1') {
+    $_vscodeDone = $true
+    if ($DryRun) {
+        $_vscodeTempWorker = Join-Path ([IO.Path]::GetTempPath()) "endor-vscode-$([Guid]::NewGuid().ToString('N')).ps1"
+        [IO.File]::WriteAllText($_vscodeTempWorker, $_vscodeWorkerContent, [Text.UTF8Encoding]::new($false))
         try {
-            $taskName = 'Endor VS Code Extension Firewall'
-            $powerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-            $taskAction = New-ScheduledTaskAction -Execute $powerShellExe `
-                -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$_vscodeWorkerPath`" -Mode Watch"
-            $taskTrigger = New-ScheduledTaskTrigger -AtStartup
-            $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-            $taskSettings = New-ScheduledTaskSettingsSet -RestartCount 999 `
-                -RestartInterval (New-TimeSpan -Minutes 1) `
-                -ExecutionTimeLimit ([TimeSpan]::Zero) `
-                -MultipleInstances IgnoreNew
-            Register-ScheduledTask -TaskName $taskName -Action $taskAction -Trigger $taskTrigger `
-                -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
-            Start-ScheduledTask -TaskName $taskName
+            $global:LASTEXITCODE = 0
+            & $_vscodeTempWorker -Mode Once -DryRun
+            if ($LASTEXITCODE) { $EndorWarned = $true }
         } catch {
-            Write-Warning "[endor] could not install VS Code update remediation task: $_"
+            Write-Warning "[endor] VS Code firewall dry run failed: $_"
             $EndorWarned = $true
+        } finally {
+            Remove-Item -LiteralPath $_vscodeTempWorker -Force -ErrorAction SilentlyContinue
+        }
+        Write-Host '[dry-run]   action : INSTALL VS Code update remediation scheduled task'
+    } else {
+        # A task that is running keeps the worker, URL included, it started with, and IgnoreNew would
+        # leave it running, so it stops before the worker is replaced. If replacing it fails, it starts
+        # again with the worker that is there.
+        $_vscodeStopped = $false
+        if ($_vscodeOnWindows -and $env:ENDOR_VSCODE_SKIP_WATCHER -ne '1' -and
+                (Get-ScheduledTask -TaskName $_vscodeTaskName -ErrorAction SilentlyContinue).State -eq 'Running') {
+            Stop-ScheduledTask -TaskName $_vscodeTaskName -ErrorAction SilentlyContinue
+            for ($_vscodeWait = 0; $_vscodeWait -lt 120; $_vscodeWait++) {
+                if ((Get-ScheduledTask -TaskName $_vscodeTaskName -ErrorAction SilentlyContinue).State -ne 'Running') { break }
+                Start-Sleep -Milliseconds 250
+            }
+            if ((Get-ScheduledTask -TaskName $_vscodeTaskName -ErrorAction SilentlyContinue).State -eq 'Running') {
+                Write-Warning "[endor] the '$_vscodeTaskName' task didn't stop within 30s, so it keeps its old worker until the next restart."
+                $EndorWarned = $true
+            }
+            $_vscodeStopped = $true
+        }
+        try {
+            New-Item -ItemType Directory -Path $_vscodeStateRoot -Force | Out-Null
+            [IO.File]::WriteAllText($_vscodeWorkerPath, $_vscodeWorkerContent, [Text.UTF8Encoding]::new($false))
+            if ($_vscodeOnWindows) {
+                & icacls.exe $_vscodeStateRoot /inheritance:r /grant:r `
+                    '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+            }
+        } catch {
+            if ($_vscodeStopped) { Start-ScheduledTask -TaskName $_vscodeTaskName -ErrorAction SilentlyContinue }
+            throw
+        }
+
+        # A worker failure is reported, not thrown, so the update remediation task is still installed.
+        try {
+            $global:LASTEXITCODE = 0
+            & $_vscodeWorkerPath -Mode Once
+            if ($LASTEXITCODE) { $EndorWarned = $true }
+        } catch {
+            Write-Warning "[endor] VS Code firewall worker failed: $_"
+            $EndorWarned = $true
+        }
+
+        if ($env:ENDOR_VSCODE_SKIP_WATCHER -ne '1') {
+            try {
+                $powerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+                $taskAction = New-ScheduledTaskAction -Execute $powerShellExe `
+                    -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$_vscodeWorkerPath`" -Mode Watch"
+                $taskTrigger = New-ScheduledTaskTrigger -AtStartup
+                $taskPrincipal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+                # Task Scheduler's default priority, 7, is below normal. While Setup and antivirus keep
+                # the CPUs busy, the worker would then wait about 4 s for Windows' anti-starvation boost,
+                # and could lose the race with Setup starting VS Code. 4 is normal priority.
+                $taskSettings = New-ScheduledTaskSettingsSet -Priority 4 -RestartCount 999 `
+                    -RestartInterval (New-TimeSpan -Minutes 1) `
+                    -ExecutionTimeLimit ([TimeSpan]::Zero) `
+                    -MultipleInstances IgnoreNew
+                Register-ScheduledTask -TaskName $_vscodeTaskName -Action $taskAction -Trigger $taskTrigger `
+                    -Principal $taskPrincipal -Settings $taskSettings -Force | Out-Null
+                Start-ScheduledTask -TaskName $_vscodeTaskName
+            } catch {
+                Write-Warning "[endor] could not install VS Code update remediation task: $_"
+                $EndorWarned = $true
+                if ($_vscodeStopped) { Start-ScheduledTask -TaskName $_vscodeTaskName -ErrorAction SilentlyContinue }
+            }
         }
     }
 }
 
-Write-Host '[endor] [done] VS Code extension firewall'
-Remove-Variable _vscodeWorkerContent, _vscodeStateRoot, _vscodeWorkerPath,
-    _vscodeTempWorker -ErrorAction SilentlyContinue
+# -- The ExtensionGalleryServiceUrl policy --
+# Only the two values this script owns change, and a value that isn't Endor's is left alone. A
+# record next to the patch's state says whether it created the key and which sign-in provider it
+# wrote. The URL is never recorded, because it carries the credential.
+if (-not $_vscodeSkip -and $_vscodeEnablePolicy -eq '1') {
+    $_vscodeDone = $true
+    try {
+        if (-not $_vscodeOnWindows) { throw 'the policy is a Windows registry setting' }
+        $_vscodeRecordPath = Join-Path $_vscodePolicyState 'record.json'
+        $_vscodeRecord = $null
+        if (Test-Path -LiteralPath $_vscodeRecordPath) {
+            try { $_vscodeRecord = Get-Content -LiteralPath $_vscodeRecordPath -Raw | ConvertFrom-Json } catch { }
+        }
+        $_vscodeOurs = [string]$_vscodeRecord.auth
+        $_vscodeBase = [Microsoft.Win32.RegistryKey]::OpenBaseKey($_vscodePolicyHive, 'Registry64')
+        $_vscodeKey = $_vscodeBase.OpenSubKey($_vscodePolicyKey, -not $DryRun)
+        $_vscodeUrl = $null
+        $_vscodePresent = $null
+        if ($_vscodeKey) {
+            $_vscodeUrl = $_vscodeKey.GetValue('ExtensionGalleryServiceUrl')
+            $_vscodePresent = $_vscodeKey.GetValue('ExtensionGalleryAuthProvider')
+        }
+        if ($null -ne $_vscodeUrl -and [string]$_vscodeUrl -ne '' -and [string]$_vscodeUrl -notlike '*/firewall/vscode/_ak/*') {
+            Write-Warning "[endor] $_vscodePolicyName sets ExtensionGalleryServiceUrl to another gallery; leaving it. Remove that value to use the Endor firewall."
+            $EndorWarned = $true
+        } else {
+            $_vscodeOwned = $null
+            $_vscodeSetAuth = $false
+            $_vscodeDeleteAuth = $false
+            if ($_vscodePolicyAuth) {
+                if ($null -eq $_vscodePresent -or ($_vscodeOurs -and [string]$_vscodePresent -ceq $_vscodeOurs)) {
+                    $_vscodeSetAuth = [string]$_vscodePresent -cne $_vscodePolicyAuth
+                    $_vscodeOwned = $_vscodePolicyAuth
+                } elseif ([string]$_vscodePresent -cne $_vscodePolicyAuth) {
+                    Write-Warning "[endor] $_vscodePolicyName sets ExtensionGalleryAuthProvider to '$_vscodePresent'; leaving it rather than setting '$_vscodePolicyAuth'."
+                    $EndorWarned = $true
+                }
+            } elseif ($_vscodeOurs -and [string]$_vscodePresent -ceq $_vscodeOurs) {
+                $_vscodeDeleteAuth = $true
+            }
+            $_vscodeNewRecord = [ordered]@{
+                createdKey = [bool]$_vscodeRecord.createdKey -or -not $_vscodeKey
+                auth = $_vscodeOwned
+            }
+            $_vscodeChange = [string]$_vscodeUrl -cne $_vscodeServiceUrl -or $_vscodeSetAuth -or $_vscodeDeleteAuth
+            if (-not $_vscodeChange) {
+                Write-Host "[endor-vscode] policy already set: $_vscodePolicyName"
+            } elseif ($DryRun) {
+                Write-Host "[dry-run]   action : SET ExtensionGalleryServiceUrl$(if ($_vscodeOwned) { ' and ExtensionGalleryAuthProvider' })"
+                Write-Host "[dry-run]   key    : $_vscodePolicyName"
+            }
+            # The record goes first, so a key this script creates is always recorded as its own.
+            if (-not $DryRun -and ($_vscodeChange -or -not $_vscodeRecord -or
+                    [bool]$_vscodeRecord.createdKey -ne $_vscodeNewRecord.createdKey -or
+                    [string]$_vscodeRecord.auth -cne [string]$_vscodeOwned)) {
+                New-Item -ItemType Directory -Path $_vscodePolicyState -Force | Out-Null
+                & icacls.exe $_vscodePolicyState /inheritance:r /grant:r `
+                    '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+                [IO.File]::WriteAllText($_vscodeRecordPath, ($_vscodeNewRecord | ConvertTo-Json),
+                    [Text.UTF8Encoding]::new($false))
+            }
+            if ($_vscodeChange -and -not $DryRun) {
+                if (-not $_vscodeKey) { $_vscodeKey = $_vscodeBase.CreateSubKey($_vscodePolicyKey) }
+                $_vscodeKey.SetValue('ExtensionGalleryServiceUrl', $_vscodeServiceUrl, 'String')
+                if ($_vscodeSetAuth) { $_vscodeKey.SetValue('ExtensionGalleryAuthProvider', $_vscodePolicyAuth, 'String') }
+                if ($_vscodeDeleteAuth) { $_vscodeKey.DeleteValue('ExtensionGalleryAuthProvider', $false) }
+                Write-Host "[endor-vscode] policy set: $_vscodePolicyName"
+            }
+        }
+        if ($_vscodeKey) { $_vscodeKey.Dispose() }
+        $_vscodeBase.Dispose()
+    } catch {
+        Write-Warning "[endor] could not set VS Code's policy: $_"
+        $EndorWarned = $true
+    }
+
+    # An older VS Code ignores the policy. The patch, if enabled, covers it until it's updated. It
+    # can't help with the sign-in provider: the editor follows the policy's URL either way.
+    foreach ($_vscodeInstall in $_vscodeInstalls) {
+        $_vscodeVersion = $null
+        if (-not [version]::TryParse(($_vscodeInstall.Version -replace '[^0-9.].*$', ''), [ref]$_vscodeVersion)) { continue }
+        if ($_vscodeVersion -lt [version]'1.99') {
+            $_vscodeGap = "VS Code $($_vscodeInstall.Version) ($($_vscodeInstall.Path)) doesn't read the ExtensionGalleryServiceUrl policy; 1.99 and later do."
+            if ($_vscodeEnablePatch -eq '1') {
+                Write-Host "[endor] note: $_vscodeGap The patch covers it until it's updated."
+            } else {
+                Write-Warning "[endor] $_vscodeGap"
+                $EndorWarned = $true
+            }
+        } elseif ($_vscodePolicyAuth -and $_vscodeVersion -lt [version]'1.137') {
+            Write-Warning "[endor] VS Code $($_vscodeInstall.Version) ($($_vscodeInstall.Path)) ignores ExtensionGalleryAuthProvider; 1.137 and later read it."
+            $EndorWarned = $true
+        }
+    }
+    # Without ENDOR_VSCODE_POLICY_AUTH the script sets no provider, so VS Code's default applies.
+    Write-Host '[endor] note: under this policy, VS Code turns the Extensions Marketplace off until the user signs in'
+    switch ($_vscodePolicyAuth) {
+        'microsoft' { Write-Host '[endor]   with a Microsoft Entra ID work or school account (see powershell/README.md).' }
+        'github' { Write-Host '[endor]   with a GitHub account that has Copilot Business or Enterprise, or a GitHub Enterprise account (see powershell/README.md).' }
+        default { Write-Host "[endor]   with an account that VS Code's default sign-in provider accepts (see powershell/README.md)." }
+    }
+} elseif (-not $_vscodeSkip -and -not $_vscodeLegacy -and $_vscodeOnWindows) {
+    # As with the patch: a policy left by an earlier deployment stays until the admin decides.
+    try {
+        $_vscodeBase = [Microsoft.Win32.RegistryKey]::OpenBaseKey($_vscodePolicyHive, 'Registry64')
+        $_vscodeKey = $_vscodeBase.OpenSubKey($_vscodePolicyKey)
+        if ($_vscodeKey -and [string]$_vscodeKey.GetValue('ExtensionGalleryServiceUrl') -like '*/firewall/vscode/_ak/*') {
+            Write-Warning "[endor] VS Code's ExtensionGalleryServiceUrl policy from an earlier deployment is still set in $_vscodePolicyName."
+            Write-Warning "[endor]   This script doesn't enable it. Regenerate with ENDOR_VSCODE_ENABLE_POLICY=true to keep it, or run endor-vscode-disable-policy.ps1 (or endor-remove.ps1) to remove it."
+            $EndorWarned = $true
+        }
+        if ($_vscodeKey) { $_vscodeKey.Dispose() }
+        $_vscodeBase.Dispose()
+    } catch {
+    }
+}
+
+if ($_vscodeDone) { Write-Host '[endor] [done] VS Code extension firewall' }
+Remove-Variable _vscodeWorkerContent, _vscodeStopped, _vscodeWait, _vscodeStateRoot, _vscodeWorkerPath, _vscodeTaskName, _vscodeOnWindows,
+    _vscodeServiceUrl, _vscodeEnablePatch, _vscodeEnablePolicy, _vscodePolicyAuth, _vscodeLegacy,
+    _vscodePolicyHive, _vscodePolicyKey, _vscodePolicyName, _vscodePolicyState, _vscodeDone, _vscodeSkip,
+    _vscodeInstalls, _vscodeTempWorker, _vscodeLeft, _vscodeRecordPath, _vscodeRecord, _vscodeOurs,
+    _vscodeBase, _vscodeKey, _vscodeUrl, _vscodePresent, _vscodeOwned, _vscodeSetAuth, _vscodeDeleteAuth,
+    _vscodeNewRecord, _vscodeChange, _vscodeInstall, _vscodeVersion, _vscodeGap -ErrorAction SilentlyContinue

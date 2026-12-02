@@ -28,6 +28,23 @@
 #                      the generated scripts send Basic Auth credentials.
 #                      US (default): https://factory.endorlabs.com
 #                      EU:           https://factory.eu.endorlabs.com
+#   ENDOR_VSCODE_ENABLE_PATCH
+#                      Optional. true or false (default; 1 and 0 also work).
+#                      Patch VS Code's product.json and keep it patched with a
+#                      SYSTEM scheduled task.
+#   ENDOR_VSCODE_ENABLE_POLICY
+#                      Optional. true or false (default; 1 and 0 also work).
+#                      Set VS Code's ExtensionGalleryServiceUrl policy in HKLM.
+#                      VS Code then turns the Marketplace off for anyone not
+#                      signed in with an eligible account.
+#   ENDOR_VSCODE_POLICY_AUTH
+#                      Optional, with the policy only. github or microsoft:
+#                      the account VS Code asks users to sign in with. Unset
+#                      by default: the scripts then set no provider, and VS
+#                      Code uses its own default.
+#                      With neither VS Code flag, endor-vscode.ps1 and endor-all.ps1
+#                      leave VS Code alone. Read the endor-vscode.ps1 section of
+#                      README.md first.
 #
 # To customise config blocks, edit shared/blocks/*.txt directly.
 # To customise orchestration logic, edit templates/*.ps1 directly.
@@ -37,9 +54,13 @@
 #   endor-python.ps1   — Python:     pip . uv . poetry
 #   endor-go.ps1       — Go:         go modules (GOPROXY -> %APPDATA%\go\env)
 #   endor-maven.ps1    — Maven:      Maven (settings.xml -> %USERPROFILE%\.m2\settings.xml)
+#   endor-nuget.ps1    — .NET:       NuGet / dotnet (NuGet.Config -> %APPDATA%\NuGet\NuGet.Config)
+#   endor-ruby.ps1     — Ruby:       Bundler (mirror -> %USERPROFILE%\.bundle\config) . gem (source -> %USERPROFILE%\.gemrc)
 #   endor-vscode.ps1   — VS Code:    extension gallery firewall + update watcher
 #   endor-all.ps1      — All of the above (single-script MDM deploy)
 #   endor-remove.ps1   — Offboarding: strips Endor config + registry env vars
+#   endor-vscode-disable-patch.ps1, endor-vscode-disable-policy.ps1
+#                      — Turn off one VS Code method, and leave everything else
 #
 # All scripts accept -DryRun: prints what would change without writing anything.
 # All scripts are idempotent — safe to re-push on MDM check-in cycles.
@@ -137,6 +158,31 @@ if ($FQDN -cnotmatch '^https://[A-Za-z0-9.-]+(:[0-9]+)?\z') {
     exit 1
 }
 
+# -- Feature flags -------------------------------------------------------------
+# Get-FlagValue <name>: '1' or '0'. Accepts true, false, 1 and 0 in any case; unset or empty is
+# '0'. Mirrors flag_value in generate.sh.
+function Get-FlagValue {
+    param([string]$Name)
+    $raw = [string][Environment]::GetEnvironmentVariable($Name)
+    $value = $raw.ToLowerInvariant()
+    if ($value -ceq '1' -or $value -ceq 'true') { return '1' }
+    if ($value -ceq '' -or $value -ceq '0' -or $value -ceq 'false') { return '0' }
+    $shown = $raw -creplace '[^\x20-\x7E]', '?'
+    Write-Error "$Name must be true, false, 1 or 0. got: $shown"
+    exit 1
+}
+$VSCODE_ENABLE_PATCH  = Get-FlagValue 'ENDOR_VSCODE_ENABLE_PATCH'
+$VSCODE_ENABLE_POLICY = Get-FlagValue 'ENDOR_VSCODE_ENABLE_POLICY'
+$VSCODE_POLICY_AUTH   = ([string]$env:ENDOR_VSCODE_POLICY_AUTH).ToLowerInvariant()
+if ($VSCODE_POLICY_AUTH -cnotin '', 'github', 'microsoft') {
+    Write-Error 'ENDOR_VSCODE_POLICY_AUTH must be github or microsoft'
+    exit 1
+}
+if ($VSCODE_POLICY_AUTH -and $VSCODE_ENABLE_POLICY -ne '1') {
+    Write-Error 'ENDOR_VSCODE_POLICY_AUTH applies only with ENDOR_VSCODE_ENABLE_POLICY=true'
+    exit 1
+}
+
 # -- Compute derived values ----------------------------------------------------
 # Package-manager attribution credentials are computed at install time because
 # <console-user>@<machine> exists only on the endpoint. Machine-independent
@@ -148,7 +194,11 @@ $NPM_REGISTRY_URL  = "$FQDN/v1/namespaces/$ENDOR_NAMESPACE/firewall/npm/"
 $NPM_REGISTRY_HOST = "$FQDN_HOST/v1/namespaces/$ENDOR_NAMESPACE/firewall/npm/"
 $PYPI_URL          = "$FQDN/v1/namespaces/$ENDOR_NAMESPACE/firewall/pypi/simple/"
 $MAVEN_REGISTRY_URL = "$FQDN/v1/namespaces/$ENDOR_NAMESPACE/firewall/maven/"
-$VSCODE_TOKEN = [System.Convert]::ToBase64String(
+$NUGET_SOURCE_URL   = "$FQDN/v1/namespaces/$ENDOR_NAMESPACE/firewall/nuget/v3/index.json"
+$GEM_MIRROR_URL     = "$FQDN/v1/namespaces/$ENDOR_NAMESPACE/firewall/gem/"
+# Bundler keys credentials by host name: upper-case, '.' -> '__', '-' -> '___', no port. Mirrors generate.sh.
+$BUNDLE_HOST_KEY    = $TRUSTED_HOST.ToUpperInvariant().Replace('-', '___').Replace('.', '__')
+$VSCODE_TOKEN =[System.Convert]::ToBase64String(
     [System.Text.Encoding]::UTF8.GetBytes("${ENDOR_API_KEY_ID}:${ENDOR_API_SECRET}")
 ).TrimEnd('=').Replace('+', '-').Replace('/', '_')
 $VSCODE_SERVICE_URL = "$FQDN/v1/namespaces/$ENDOR_NAMESPACE/firewall/vscode/_ak/$VSCODE_TOKEN"
@@ -158,6 +208,10 @@ $OutDir = Join-Path $ScriptDir "out\$ENDOR_NAMESPACE"
 New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
 
 # -- Template substitution -----------------------------------------------------
+# Every script inlines lib/attribution.ps1, then lib/common.ps1.
+$LibCommonText = (Get-Content (Join-Path $LibDir 'attribution.ps1') -Raw -Encoding UTF8).TrimEnd() + "`n`n" +
+    (Get-Content (Join-Path $LibDir 'common.ps1') -Raw -Encoding UTF8)
+
 # Uses String.Replace() (literal, not regex) to avoid issues with $ in values.
 function Invoke-Substitute {
     param([string]$Content)
@@ -175,7 +229,14 @@ function Invoke-Substitute {
     $r = $r.Replace('{{PYPI_URL}}',           $PYPI_URL)
     $r = $r.Replace('{{TRUSTED_HOST}}',       $TRUSTED_HOST)
     $r = $r.Replace('{{MAVEN_REGISTRY_URL}}', $MAVEN_REGISTRY_URL)
+    $r = $r.Replace('{{NUGET_SOURCE_URL}}',   $NUGET_SOURCE_URL)
+    $r = $r.Replace('{{GEM_MIRROR_URL}}',     $GEM_MIRROR_URL)
+    $r = $r.Replace('{{BUNDLE_HOST_KEY}}',    $BUNDLE_HOST_KEY)
     $r = $r.Replace('{{VSCODE_SERVICE_URL}}',  $VSCODE_SERVICE_URL)
+    $r = $r.Replace('{{VSCODE_ENABLE_PATCH}}',  $VSCODE_ENABLE_PATCH)
+    $r = $r.Replace('{{VSCODE_ENABLE_POLICY}}', $VSCODE_ENABLE_POLICY)
+    $r = $r.Replace('{{VSCODE_POLICY_AUTH}}',   $VSCODE_POLICY_AUTH)
+    $r = $r.Replace('{{VSCODE_REMOVE_SCOPE}}',  'all')
     $r
 }
 
@@ -202,6 +263,11 @@ function Get-AllBlocks {
         (Get-BlockAssignment 'GO_BLOCK'             (Join-Path $SharedBlocksDir 'goenv.txt')),
         (Get-BlockAssignment 'MAVEN_SERVER_BLOCK'   (Join-Path $SharedBlocksDir 'mavensettings_server.txt')),
         (Get-BlockAssignment 'MAVEN_MIRROR_BLOCK'   (Join-Path $SharedBlocksDir 'mavensettings_mirror.txt')),
+        (Get-BlockAssignment 'NUGET_SOURCES_BLOCK'  (Join-Path $SharedBlocksDir 'nugetconfig_sources.txt')),
+        (Get-BlockAssignment 'NUGET_CREDENTIALS_BLOCK' (Join-Path $SharedBlocksDir 'nugetconfig_credentials.txt')),
+        (Get-BlockAssignment 'NUGET_SOURCEMAPPING_BLOCK' (Join-Path $SharedBlocksDir 'nugetconfig_sourcemapping.txt')),
+        (Get-BlockAssignment 'BUNDLE_BLOCK'         (Join-Path $SharedBlocksDir 'bundleconfig.txt')),
+        (Get-BlockAssignment 'GEMRC_BLOCK'          (Join-Path $SharedBlocksDir 'gemrc.txt')),
         '# --',
         ''
     ) -join "`n"
@@ -213,7 +279,7 @@ function Get-AllBlocks {
 function Get-ScriptHeader {
     param([string]$ScriptName, [string]$Description)
     $tpl    = Get-Content (Join-Path $TmplDir 'script-header.ps1') -Raw -Encoding UTF8
-    $common = Get-Content (Join-Path $LibDir  'common.ps1')        -Raw -Encoding UTF8
+    $common = $LibCommonText
     $r = Invoke-Substitute $tpl
     $r = $r.Replace('{{DESCRIPTION}}',    $Description)
     $r = $r.Replace('{{SCRIPTNAME}}',     $ScriptName)
@@ -319,6 +385,16 @@ Build-Script `
     (Join-Path $OutDir  'endor-maven.ps1') `
     'Configures Maven (~\.m2\settings.xml) for Endor Package Firewall.'
 
+Build-Script `
+    (Join-Path $TmplDir 'nuget.ps1') `
+    (Join-Path $OutDir  'endor-nuget.ps1') `
+    'Configures NuGet / .NET (%APPDATA%\NuGet\NuGet.Config) for Endor Package Firewall.'
+
+Build-Script `
+    (Join-Path $TmplDir 'ruby.ps1') `
+    (Join-Path $OutDir  'endor-ruby.ps1') `
+    'Configures Ruby -- Bundler (%USERPROFILE%\.bundle\config) and gem (%USERPROFILE%\.gemrc) -- for Endor Package Firewall.'
+
 Build-SystemScript `
     (Join-Path $TmplDir 'vscode.ps1') `
     (Join-Path $OutDir  'endor-vscode.ps1') `
@@ -326,6 +402,55 @@ Build-SystemScript `
 
 # -- Generate remove script ----------------------------------------------------
 Build-RemoveScript (Join-Path $OutDir 'endor-remove.ps1')
+
+# -- Generate the VS Code disable scripts --------------------------------------
+# Each turns off one VS Code method, whichever the scripts were generated with, so admins can
+# switch methods without endor-remove.ps1, which also removes the package-manager configuration.
+# They are the VS Code section of templates/remove.ps1 with its scope filled in, so that section
+# must be marked exactly once. Mirrors generate.sh.
+$_removeTemplate = Get-Content (Join-Path $TmplDir 'remove.ps1') -Raw -Encoding UTF8
+$_vscodeSections = [regex]::Matches($_removeTemplate,
+    '(?ms)^# >>> endor-vscode-remove\r?$.*?^# <<< endor-vscode-remove\r?$')
+if ($_vscodeSections.Count -ne 1 -or
+        ([regex]::Matches($_removeTemplate, '(?m)^# >>> endor-vscode-remove\r?$')).Count -ne 1 -or
+        ([regex]::Matches($_removeTemplate, '(?m)^# <<< endor-vscode-remove\r?$')).Count -ne 1 -or
+        ($_vscodeSections[0].Value -split "`n").Count -lt 3) {
+    Write-Error ("templates/remove.ps1 must mark one non-empty VS Code section with " +
+                 "'# >>> endor-vscode-remove' and '# <<< endor-vscode-remove'.")
+    exit 1
+}
+
+# Build-VSCodeDisableScript <scope> <outputpath> <description> <what is off> <its flag>
+function Build-VSCodeDisableScript {
+    param([string]$Scope, [string]$OutputPath, [string]$Description, [string]$What, [string]$Flag)
+    $name = Split-Path $OutputPath -Leaf
+    $closing = @"
+
+Write-Host ''
+if (`$DryRun) {
+    Write-Host '[endor] [done] Dry run complete -- nothing changed.'
+} elseif (-not `$EndorWarned) {
+    Write-Host '[endor] [done] $What is off.'
+    Write-Host '[endor]   An endor-vscode.ps1 generated with $Flag turns it on again: replace it in your MDM'
+    Write-Host '[endor]   with one generated without it.'
+}
+"@
+    $parts = @(
+        (Get-SystemScriptHeader -ScriptName $name -Description $Description),
+        (Invoke-Substitute $_vscodeSections[0].Value.Replace('{{VSCODE_REMOVE_SCOPE}}', $Scope)),
+        $closing,
+        $ScriptFooter
+    )
+    Set-Content -Path $OutputPath -Value ($parts -join "`n") -Encoding UTF8
+}
+
+Build-VSCodeDisableScript 'patch' (Join-Path $OutDir 'endor-vscode-disable-patch.ps1') `
+    'Turns off the Endor VS Code product.json patch and its scheduled task, and restores Microsoft''s gallery settings.' `
+    'The VS Code product.json patch' 'ENDOR_VSCODE_ENABLE_PATCH'
+Build-VSCodeDisableScript 'policy' (Join-Path $OutDir 'endor-vscode-disable-policy.ps1') `
+    'Removes the Endor VS Code ExtensionGalleryServiceUrl policy from HKLM.' `
+    'The VS Code ExtensionGalleryServiceUrl policy' 'ENDOR_VSCODE_ENABLE_POLICY'
+Remove-Variable _removeTemplate, _vscodeSections
 
 # -- Generate combined all.ps1 -------------------------------------------------
 $_allName  = 'endor-all.ps1'
@@ -347,11 +472,21 @@ $_allParts = @(
     '# == Maven ==============================================================',
     (Invoke-Substitute (Get-Content (Join-Path $TmplDir 'maven.ps1') -Raw -Encoding UTF8)),
     '',
+    '# == NuGet / .NET =======================================================',
+    (Invoke-Substitute (Get-Content (Join-Path $TmplDir 'nuget.ps1') -Raw -Encoding UTF8)),
+    '',
+    '# == Ruby ===============================================================',
+    (Invoke-Substitute (Get-Content (Join-Path $TmplDir 'ruby.ps1') -Raw -Encoding UTF8)),
+    '',
     '# == VS Code extensions ==================================================',
     (Invoke-Substitute (Get-Content (Join-Path $TmplDir 'vscode.ps1') -Raw -Encoding UTF8)),
     '',
     "Write-Host ''",
-    "Write-Host '[endor] [done] All package managers and VS Code configured for $ENDOR_NAMESPACE.'",
+    $(if ($VSCODE_ENABLE_PATCH -eq '0' -and $VSCODE_ENABLE_POLICY -eq '0') {
+        "Write-Host '[endor] [done] All package managers configured for $ENDOR_NAMESPACE. VS Code: not enabled.'"
+    } else {
+        "Write-Host '[endor] [done] All package managers and VS Code configured for $ENDOR_NAMESPACE.'"
+    }),
     $ScriptFooter
 )
 Set-Content -Path (Join-Path $OutDir $_allName) -Value ($_allParts -join "`n") -Encoding UTF8
@@ -361,14 +496,30 @@ Remove-Variable -Name _allName, _allParts
 Write-Host ''
 Write-Host "OK  Generated -> $OutDir"
 Write-Host ''
-Write-Host ('   {0,-24}  {1}' -f 'endor-js.ps1',     'npm . pnpm . yarn classic . yarn 2+ . bun')
-Write-Host ('   {0,-24}  {1}' -f 'endor-python.ps1', 'pip . uv . poetry')
-Write-Host ('   {0,-24}  {1}' -f 'endor-go.ps1',     'go modules (GOPROXY)')
-Write-Host ('   {0,-24}  {1}' -f 'endor-maven.ps1',  'maven (~\.m2\settings.xml)')
-Write-Host ('   {0,-24}  {1}' -f 'endor-vscode.ps1', 'VS Code extension gallery + update remediation')
-Write-Host ('   {0,-24}  {1}' -f 'endor-all.ps1',    'all of the above (single-script deploy)')
-Write-Host ('   {0,-24}  {1}' -f 'endor-remove.ps1', 'offboarding -- strips all Endor config + registry env vars')
+Write-Host ('   {0,-31}  {1}' -f 'endor-js.ps1',     'npm . pnpm . yarn classic . yarn 2+ . bun')
+Write-Host ('   {0,-31}  {1}' -f 'endor-python.ps1', 'pip . uv . poetry')
+Write-Host ('   {0,-31}  {1}' -f 'endor-go.ps1',     'go modules (GOPROXY)')
+Write-Host ('   {0,-31}  {1}' -f 'endor-maven.ps1',  'maven (~\.m2\settings.xml)')
+Write-Host ('   {0,-31}  {1}' -f 'endor-nuget.ps1',  'nuget / dotnet (%APPDATA%\NuGet\NuGet.Config)')
+Write-Host ('   {0,-31}  {1}' -f 'endor-ruby.ps1',   'bundler (%USERPROFILE%\.bundle\config) . gem (%USERPROFILE%\.gemrc)')
+Write-Host ('   {0,-31}  {1}' -f 'endor-vscode.ps1', 'VS Code extension gallery + update remediation')
+Write-Host ('   {0,-31}  {1}' -f 'endor-all.ps1',    'all of the above (single-script deploy)')
+Write-Host ('   {0,-31}  {1}' -f 'endor-remove.ps1', 'offboarding -- strips all Endor config + registry env vars')
+Write-Host ('   {0,-31}  {1}' -f 'endor-vscode-disable-patch.ps1', 'turns off the VS Code product.json patch only')
+Write-Host ('   {0,-31}  {1}' -f 'endor-vscode-disable-policy.ps1', 'turns off the VS Code policy only')
 Write-Host ''
+if ($VSCODE_ENABLE_PATCH -eq '0' -and $VSCODE_ENABLE_POLICY -eq '0') {
+    Write-Warning 'VS Code: no method enabled, so endor-vscode.ps1 and endor-all.ps1 leave VS Code alone.'
+    Write-Warning 'Set ENDOR_VSCODE_ENABLE_PATCH=true and/or ENDOR_VSCODE_ENABLE_POLICY=true (see README.md).'
+} else {
+    $_policyShown = if ($VSCODE_ENABLE_POLICY -ne '1') { 'off' } elseif ($VSCODE_POLICY_AUTH) { "on (sign-in: $VSCODE_POLICY_AUTH)" } else { "on (sign-in: VS Code's default)" }
+    Write-Host ("   VS Code: product.json patch {0}, policy {1}." -f $(if ($VSCODE_ENABLE_PATCH -eq '1') { 'on' } else { 'off' }), $_policyShown)
+    if ($VSCODE_ENABLE_POLICY -eq '1') {
+        Write-Host '   With the policy, VS Code turns the Extensions Marketplace off for anyone not signed in'
+        Write-Host '   with an eligible account. See README.md before deploying.'
+    }
+    Remove-Variable _policyShown
+}
 Write-Host '   All scripts accept -DryRun to preview changes without writing anything.'
 Write-Host '   Upload to your MDM tool (Intune). Each script is self-contained and idempotent.'
 Write-Host ''
