@@ -17,8 +17,9 @@ echo "[endor-maven] ── Maven ───────────────�
 
 MAVEN_SETTINGS="$USER_HOME/.m2/settings.xml"
 
-# warn if the admin already defines a mirror outside an Endor block -- ours is
-# placed first, but a mirror matching a repository id exactly still beats '*'.
+# warn if the admin already defines a mirror outside an Endor block -- ours are
+# placed first (mirrorOf * and central), but a mirror naming any other
+# repository id exactly still wins for that repository.
 warn_if_xml_key_conflict \
     "$MAVEN_SETTINGS" \
     "<mirror>" \
