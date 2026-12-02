@@ -46,7 +46,8 @@ shared/blocks/
 ├── pipconf.txt        ← pip.conf / pip.ini content
 ├── uvtoml.txt         ← uv.toml content
 ├── goenv.txt          ← go env file content  (GOPROXY)
-├── mavensettings.txt  ← ~/.m2/settings.xml fragment  (Maven mirror + server)
+├── mavensettings_server.txt  ← ~/.m2/settings.xml <server> entry  (merged into <servers>)
+├── mavensettings_mirror.txt  ← ~/.m2/settings.xml <mirror> entry  (merged into <mirrors>)
 ├── bundleconfig.txt   ← ~/.bundle/config keys  (Bundler mirror; credentials come from env.sh / HKCU)
 ├── gemrc.txt          ← ~/.gemrc :sources: block  (gem)
 ├── nugetconfig_sources.txt        ← NuGet.Config <packageSources> items  (clear + Endor source)

@@ -42,7 +42,8 @@ powershell/
 ├── pipconf.txt              ← %APPDATA%\pip\pip.ini content
 ├── uvtoml.txt               ← %APPDATA%\uv\uv.toml content
 ├── goenv.txt                ← go env file content  (path resolved via `go env GOENV`)
-├── mavensettings.txt        ← %USERPROFILE%\.m2\settings.xml fragment  (Maven mirror + server)
+├── mavensettings_server.txt ← %USERPROFILE%\.m2\settings.xml <server> entry  (merged into <servers>)
+├── mavensettings_mirror.txt ← %USERPROFILE%\.m2\settings.xml <mirror> entry  (merged into <mirrors>)
 ├── bundleconfig.txt         ← .bundle\config keys  (Bundler mirror)
 ├── gemrc.txt                ← .gemrc :sources: block  (gem)
 ├── nugetconfig_sources.txt        ← NuGet.Config <packageSources> items  (clear + Endor source)
@@ -227,12 +228,15 @@ Writes an Endor-managed block to:
 | `%USERPROFILE%\.m2\settings.xml` | Maven (all versions); Gradle when it reads `~/.m2` | `${env.ENDOR_API_KEY_ID}` / `${env.ENDOR_API_SECRET}` env var refs |
 
 Key behaviour:
-- **XML-aware writer**: `settings.xml` is XML, so the generic sentinel `Invoke-UpsertBlock` cannot be used (it would append after `</settings>` and corrupt the file). `endor-maven.ps1` uses `Invoke-UpsertXmlBlock`, which inserts an XML-comment-delimited fragment **immediately before** `</settings>`.
-- **Fresh machine**: if `settings.xml` does not exist, a complete minimal schema-referenced file is created wrapping the Endor fragment.
-- **Existing file**: the fragment is spliced in before `</settings>`; other elements are preserved. Re-runs replace only the Endor fragment (idempotent).
-- **`<mirror>` with `<mirrorOf>*</mirrorOf>`** routes every repository request through the firewall.
+- **XML-aware writer**: `endor-maven.ps1` uses `Invoke-UpsertMavenSettings` (same behaviour as the bash `upsert_maven_settings`); the generic `Invoke-UpsertBlock` would append after `</settings>` and corrupt the file. Re-runs replace only the Endor entries (idempotent); everything else is preserved.
+- **Merged, never duplicated**: Maven refuses to load a `settings.xml` that repeats a section (`Duplicated tag: 'servers'`), so the Endor `<server>` and `<mirror>` are inserted **inside** the user's existing `<servers>` / `<mirrors>` sections, each wrapped in XML-comment markers. A missing section is created before `</settings>` (markers around the whole section); a self-closing `<servers/>` is expanded. Commented-out sections — Maven's stock `settings.xml` is full of them — are ignored.
+- **Mirror precedence**: the Endor mirror is the **first** child of `<mirrors>`, because Maven uses the first wildcard mirror that matches. A user mirror whose `<mirrorOf>` names a repository id exactly still wins for that repository, so an existing `<mirror>` triggers a warning.
+- **Upgrade**: the old layout (one Endor block that carried its own `<servers>`/`<mirrors>`, which broke files that already had those sections) is stripped and replaced on the next run.
+- **Fresh machine**: if `settings.xml` does not exist, a minimal schema-referenced file is created and the sections are added to it.
+- **Malformed or unsupported layout** (no `</settings>`, or `<servers>` / `<mirrors>` / `</settings>` sharing a line with other markup, e.g. a one-line file): left untouched with a warning.
+- **`<mirror>` with `<mirrorOf>*</mirrorOf>`** routes every repository request through the firewall — the Maven equivalent of npm's `registry=`.
 - **No baked credentials**: Maven expands `${env.*}` from the process environment. `ENDOR_API_KEY_ID` / `ENDOR_API_SECRET` are already in `HKCU:\Environment`, and a matching `<server id="endor-firewall">` attaches them to the mirror.
-- **Removal**: `endor-remove.ps1` strips only the Endor fragment; if the file is left with an empty `<settings>` scaffold, it is deleted.
+- **Removal**: `endor-remove.ps1` strips only the Endor blocks, restoring the file as it was; if only an empty `<settings>` scaffold is left, it is deleted.
 
 ---
 
@@ -407,7 +411,8 @@ To change what gets written to a config file on target machines, edit the releva
 | `../shared/blocks/pipconf.txt` | `%APPDATA%\pip\pip.ini` |
 | `../shared/blocks/uvtoml.txt` | `%APPDATA%\uv\uv.toml` |
 | `../shared/blocks/goenv.txt` | `%APPDATA%\go\env` |
-| `../shared/blocks/mavensettings.txt` | `%USERPROFILE%\.m2\settings.xml` |
+| `../shared/blocks/mavensettings_server.txt` | `%USERPROFILE%\.m2\settings.xml` `<server>` entry |
+| `../shared/blocks/mavensettings_mirror.txt` | `%USERPROFILE%\.m2\settings.xml` `<mirror>` entry |
 | `../shared/blocks/nugetconfig_sources.txt` | `%APPDATA%\NuGet\NuGet.Config` → `<packageSources>` |
 | `../shared/blocks/nugetconfig_credentials.txt` | `%APPDATA%\NuGet\NuGet.Config` → `<packageSourceCredentials>` |
 | `../shared/blocks/nugetconfig_sourcemapping.txt` | `%APPDATA%\NuGet\NuGet.Config` → `<packageSourceMapping>` (only when the section exists) |

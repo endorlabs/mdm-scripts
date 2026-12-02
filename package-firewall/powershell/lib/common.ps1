@@ -19,8 +19,10 @@
 #                                                  '#endor-bak#') when both content and file
 #                                                  declare [global]
 #   Invoke-RemoveBlock    <path> ...             — strips Endor sentinel block from a file
-#   Invoke-UpsertXmlBlock <path> <content> ...   — XML-aware writer for Maven settings.xml
-#   Remove-XmlBlock       <path> ...             — strips Endor XML block from settings.xml
+#   Invoke-UpsertMavenSettings <path> <server> <mirror> ...
+#                                                — Maven settings.xml writer; merges entries INTO
+#                                                  the existing <servers>/<mirrors> sections
+#   Remove-XmlBlock       <path> ...             — strips Endor XML blocks from settings.xml
 #   Test-KeyConflict      <path> <pattern> <label> — warns when a key exists outside an Endor block
 #   Test-XmlKeyConflict   <path> <pattern> <label> — same, but for XML-comment-delimited blocks
 #   Invoke-UpsertNuGetBlock <path> <section> <content> ...
@@ -49,8 +51,9 @@ $ENDOR_BLOCK_START = '# ===== BEGIN ENDOR PACKAGE FIREWALL (managed — do not e
 $ENDOR_BLOCK_END   = '# ===== END ENDOR PACKAGE FIREWALL ====='
 
 # XML sentinel markers — used for settings.xml (Maven) and NuGet.Config, which cannot use '#' comments.
-# These MUST match the BEGIN/END lines in shared/blocks/mavensettings.txt and nugetconfig_*.txt
-# exactly, and the bash ENDOR_XML_BLOCK_* markers, or re-runs and removal cannot find the block.
+# These MUST match the BEGIN/END lines in shared/blocks/nugetconfig_*.txt exactly (Maven entries are
+# wrapped by Invoke-UpsertMavenSettings), and the bash ENDOR_XML_BLOCK_* markers, or re-runs and
+# removal cannot find the block.
 $ENDOR_XML_BLOCK_START = '<!-- ===== BEGIN ENDOR PACKAGE FIREWALL (managed — do not edit) ===== -->'
 $ENDOR_XML_BLOCK_END   = '<!-- ===== END ENDOR PACKAGE FIREWALL ===== -->'
 
@@ -390,95 +393,162 @@ function Invoke-RemoveBlock {
     }
 }
 
-# Invoke-UpsertXmlBlock <filepath> <content> <username> [-DryRun]
+# Invoke-UpsertMavenSettings <filepath> <server> <mirror> <username> [-DryRun]
 #
-# Idempotent writer for an XML settings file (Maven %USERPROFILE%\.m2\settings.xml).
-# The generic Invoke-UpsertBlock appends to EOF, which for XML would land after
-# </settings> and produce invalid XML — so Maven needs this XML-aware variant.
-#   - File absent             -> create a minimal settings.xml wrapping the fragment
-#   - File present, has block  -> replace only the delimited fragment
-#   - File present, no block   -> insert fragment just before </settings>
-#   - -DryRun                 -> prints what would happen, writes nothing
-# The fragment carries its own XML-comment sentinels (from mavensettings.txt), so
-# this helper detects/strips by the marker strings rather than adding them itself.
-function Invoke-UpsertXmlBlock {
+# Idempotent writer for Maven %USERPROFILE%\.m2\settings.xml. Maven rejects a
+# settings.xml that repeats a section ("Duplicated tag: 'servers'"), so the
+# Endor <server> and <mirror> entries are merged INTO the user's existing
+# <servers>/<mirrors> sections, each wrapped in the ENDOR_XML_BLOCK markers:
+#   - Section present            -> entry inserted as its FIRST child (Maven picks
+#                                   the first matching mirror, so ours wins for *)
+#   - Section self-closing       -> expanded, then the entry inserted
+#   - Section absent             -> whole section created before </settings>,
+#                                   markers around it so removal restores the file
+#   - Commented-out sections     -> ignored (Maven's stock settings.xml has them)
+#   - File absent / blank        -> minimal settings.xml scaffold created first
+#   - Existing Endor blocks      -> all stripped first, including the pre-merge
+#                                   layout that added a second <servers>/<mirrors>
+#   - Malformed (no </settings>) or a section tag sharing its line with
+#     other markup (e.g. a one-line file) -> warn and leave untouched
+#   - -DryRun                    -> prints what would happen, writes nothing
+# Mirrors upsert_maven_settings in the bash lib/common.sh.
+function Invoke-UpsertMavenSettings {
     param(
         [string]$FilePath,
-        [string]$Content,
+        [string]$Server,
+        [string]$Mirror,
         [string]$Username,
         [switch]$DryRun
     )
 
-    $dir        = Split-Path $FilePath -Parent
+    $start      = $ENDOR_XML_BLOCK_START
+    $end        = $ENDOR_XML_BLOCK_END
     $fileExists = Test-Path $FilePath
     $raw        = if ($fileExists) { Get-Content $FilePath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue } else { '' }
-    $hasBlock   = $raw -match [regex]::Escape($ENDOR_XML_BLOCK_START)
+    $legacy     = $false
 
-    if ($DryRun) {
-        if ($hasBlock) {
-            Write-Host '[dry-run]   action : REPLACE Endor block in settings.xml'
-        } elseif ($fileExists) {
-            Write-Host '[dry-run]   action : INSERT Endor block before </settings>'
-        } else {
-            Write-Host '[dry-run]   action : CREATE settings.xml with Endor block'
-        }
-        Write-Host "[dry-run]   file   : $FilePath"
-        $Content -split "`n" | ForEach-Object { Write-Host "[dry-run]     $_" }
-        Write-Host ''
-        return
-    }
-
-    if ($dir -and -not (Test-Path $dir)) {
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    }
-
-    # Case 1: file absent -> write a complete minimal settings.xml
-    if (-not $fileExists) {
-        $scaffold = @(
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        $lines = @(
             '<?xml version="1.0" encoding="UTF-8"?>'
             '<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"'
             '          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"'
             '          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 http://maven.apache.org/xsd/settings-1.2.0.xsd">'
-            $Content
             '</settings>'
         )
-        Write-EndorFile -FilePath $FilePath -Lines $scaffold
-        Set-FileRestrictedAcl -FilePath $FilePath -Username $Username
+    } else {
+        $lines = @(Get-Content $FilePath -Encoding UTF8)
+        # Pre-merge layout: one Endor block carrying its own <servers>/<mirrors>.
+        $inBlock = $false
+        foreach ($line in $lines) {
+            if ($line.Contains($start)) { $inBlock = $true;  continue }
+            if ($line.Contains($end))   { $inBlock = $false; continue }
+            if ($inBlock -and $line -match '<(servers|mirrors)\s*>') { $legacy = $true; break }
+        }
+    }
+
+    $entries = @{
+        servers = @($Server -split "\r?\n")
+        mirrors = @($Mirror -split "\r?\n")
+    }
+    # Line-based like the bash helper: <servers>, <mirrors> and </settings> must
+    # each sit on their own line. Comments are tracked across lines because
+    # Maven's stock settings.xml keeps commented-out sections.
+    $act    = [ordered]@{}
+    $out    = [System.Collections.Generic.List[string]]::new()
+    $inCom  = $false
+    $skip   = $false
+    $closed = $false
+    $bad    = $false
+
+    foreach ($line in $lines) {
+        if ($skip) { if ($line.Contains($end)) { $skip = $false }; continue }
+        if ($line.Contains($start)) { if (-not $line.Contains($end)) { $skip = $true }; continue }
+
+        # The line with <!-- --> comments blanked out; $inCom carries across lines.
+        $a = ''; $rest = $line
+        while ($rest -ne '') {
+            if ($inCom) {
+                $o = $rest.IndexOf('-->', [System.StringComparison]::Ordinal)
+                if ($o -lt 0) { $rest = '' } else { $rest = $rest.Substring($o + 3); $inCom = $false }
+            } else {
+                $o = $rest.IndexOf('<!--', [System.StringComparison]::Ordinal)
+                if ($o -lt 0) { $a += $rest; $rest = '' } else { $a += $rest.Substring(0, $o) + ' '; $rest = $rest.Substring($o + 4); $inCom = $true }
+            }
+        }
+
+        if ($a -match '</settings\s*>') {
+            if ($a -notmatch '^\s*</settings\s*>\s*$') { $bad = $true }
+            elseif (-not $closed) {
+                foreach ($s in 'servers', 'mirrors') {
+                    if ($act.Contains($s)) { continue }
+                    $out.Add("  $start"); $out.Add("  <$s>")
+                    foreach ($l in $entries[$s]) { $out.Add("    $l") }
+                    $out.Add("  </$s>"); $out.Add("  $end")
+                    $act[$s] = 'create'
+                }
+                $closed = $true
+            }
+            $out.Add($line); continue
+        }
+
+        $hasServers = $a -match '<servers\s*/?>'
+        $hasMirrors = $a -match '<mirrors\s*/?>'
+        if (-not ($hasServers -or $hasMirrors)) { $out.Add($line); continue }
+        $sec = if ($hasServers) { 'servers' } else { 'mirrors' }
+        if (($hasServers -and $hasMirrors) -or $act.Contains($sec) -or $a -notmatch "^\s*<$sec\s*/?>\s*$") {
+            $bad = $true; $out.Add($line); continue
+        }
+
+        $ind   = [regex]::Match($line, '^\s*').Value
+        $child = "$ind  "
+        $self  = $a -match '/>'
+        if ($self) { $out.Add("$ind<$sec>"); $act[$sec] = 'expand' }
+        else       { $out.Add($line);        $act[$sec] = 'merge' }
+        $out.Add("$child$start")
+        foreach ($l in $entries[$sec]) { $out.Add("$child$l") }
+        $out.Add("$child$end")
+        if ($self) { $out.Add("$ind</$sec>") }
+    }
+
+    if ($bad) {
+        Write-Warning "[endor] WARNING: ${FilePath}: <servers>, <mirrors> and </settings> must each be on their own line -- left untouched."
+        $script:EndorWarned = $true
+        return
+    }
+    if (-not $closed) {
+        Write-Warning "[endor] WARNING: could not place Endor entries in $FilePath (no </settings>?) -- left untouched."
+        $script:EndorWarned = $true
         return
     }
 
-    # Case 2: existing Endor block -> strip it (between and including the markers)
-    $lines = @(Get-Content $FilePath -Encoding UTF8)
-    if ($hasBlock) {
-        $inBlock = $false
-        $kept    = [System.Collections.Generic.List[string]]::new()
-        foreach ($line in $lines) {
-            if ($line -match [regex]::Escape($ENDOR_XML_BLOCK_START)) { $inBlock = $true;  continue }
-            if ($line -match [regex]::Escape($ENDOR_XML_BLOCK_END))   { $inBlock = $false; continue }
-            if (-not $inBlock) { $kept.Add($line) }
+    if ($DryRun) {
+        if (-not $fileExists) { Write-Host '[dry-run]   action : CREATE settings.xml' }
+        if ($legacy) { Write-Host '[dry-run]   action : REPLACE old Endor block (separate <servers>/<mirrors>) with merged entries' }
+        foreach ($s in $act.Keys) {
+            switch ($act[$s]) {
+                'merge'  { Write-Host "[dry-run]   action : INSERT Endor entry at top of existing <$s>" }
+                'expand' { Write-Host "[dry-run]   action : EXPAND <$s/> and insert Endor entry" }
+                'create' { Write-Host "[dry-run]   action : CREATE <$s> with Endor entry before </settings>" }
+            }
         }
-        $lines = $kept.ToArray()
+        Write-Host "[dry-run]   file   : $FilePath"
+        ($Server, $Mirror) -join "`n" -split "\r?\n" | ForEach-Object { Write-Host "[dry-run]     $_" }
+        Write-Host ''
+        return
     }
 
-    # Case 3: insert the fresh fragment immediately before the first </settings>
-    $out      = [System.Collections.Generic.List[string]]::new()
-    $inserted = $false
-    foreach ($line in $lines) {
-        if (-not $inserted -and $line -match '</settings>') {
-            $out.Add($Content)
-            $inserted = $true
-        }
-        $out.Add($line)
+    $dir = Split-Path $FilePath -Parent
+    if ($dir -and -not (Test-Path $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
-    if (-not $inserted) { $out.Add($Content) }  # no closing tag found — append so it isn't lost
-
     Write-EndorFile -FilePath $FilePath -Lines $out
+    if ($legacy) { Write-Host "[endor] NOTE: replaced old Endor block in $FilePath (duplicate <servers>/<mirrors>) with merged entries" }
     Set-FileRestrictedAcl -FilePath $FilePath -Username $Username
 }
 
 # Remove-XmlBlock <filepath> [-DryRun]
 #
-# Strips the Endor XML fragment from settings.xml. If the file is left with only
+# Strips every Endor XML block from settings.xml. If the file is left with only
 # the empty <settings> scaffold (i.e. it was Endor-only), the whole file is deleted.
 function Remove-XmlBlock {
     param([string]$FilePath, [switch]$DryRun)
@@ -509,8 +579,10 @@ function Remove-XmlBlock {
         if (-not $inBlock) { $kept.Add($line) }
     }
 
-    # If only the empty XML scaffold remains (no real Maven elements), delete the file
-    $hasContent = ($kept -join "`n") -match '<(server|mirror|profile|proxy|pluginGroup|repository)'
+    # Only the empty scaffold left (XML declaration + bare <settings>, no other
+    # content or comments) -> the file was Endor-only -> delete it.
+    $rest       = ($kept -join ' ') -replace '<\?xml[^>]*\?>', '' -replace '<settings[^>]*>', '' -replace '</settings\s*>', ''
+    $hasContent = $rest -match '\S'
     if (-not $hasContent) {
         Remove-Item $FilePath -Force
         Write-Host "[endor-remove] deleted (was empty) : $FilePath"

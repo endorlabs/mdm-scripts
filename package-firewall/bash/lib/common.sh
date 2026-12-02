@@ -22,6 +22,10 @@
 #                                                honours DRY_RUN=1 (prints intent, no writes)
 #   warn_if_key_conflict    <file> <pattern> <label>
 #                                              — warns when a key exists outside an Endor block
+#   upsert_maven_settings   <file> <server> <mirror> <owner> <group>
+#                                              — settings.xml writer; merges entries INTO the
+#                                                existing <servers>/<mirrors> sections
+#   remove_xml_block        <file> <owner> <group> — strips Endor blocks from settings.xml
 #   warn_if_xml_key_conflict <file> <pattern> <label>
 #                                              — same, but for XML-comment-delimited blocks
 #                                                (e.g. Maven settings.xml)
@@ -50,8 +54,8 @@ ENDOR_BLOCK_START="# ===== BEGIN ENDOR PACKAGE FIREWALL (managed — do not edit
 ENDOR_BLOCK_END="# ===== END ENDOR PACKAGE FIREWALL ====="
 
 # XML sentinel markers — used for settings.xml (Maven) and NuGet.Config, which cannot use '#' comments.
-# These MUST match the BEGIN/END lines in shared/blocks/mavensettings.txt and nugetconfig_*.txt
-# exactly, or re-runs and removal cannot find the managed block.
+# These MUST match the BEGIN/END lines in shared/blocks/nugetconfig_*.txt exactly (Maven entries
+# are wrapped by upsert_maven_settings), or re-runs and removal cannot find the managed block.
 ENDOR_XML_BLOCK_START="<!-- ===== BEGIN ENDOR PACKAGE FIREWALL (managed — do not edit) ===== -->"
 ENDOR_XML_BLOCK_END="<!-- ===== END ENDOR PACKAGE FIREWALL ===== -->"
 
@@ -289,77 +293,141 @@ upsert_block_pip() {
   chmod 600 "$file"
 }
 
-# upsert_xml_block <file> <fragment> <owner> <group>
+# upsert_maven_settings <file> <server-entry> <mirror-entry> <owner> <group>
 #
-# Idempotent writer for an XML settings file (Maven ~/.m2/settings.xml).
-# Inserts an XML-comment-delimited <fragment> immediately BEFORE the closing
-# </settings> tag, so it always lands inside the <settings> root element.
-#   - File absent             → create a minimal settings.xml wrapping the fragment
-#   - File present, has block  → replace only the delimited fragment
-#   - File present, no block   → insert fragment just before </settings>
-#   - DRY_RUN=1               → print intent, write nothing
-upsert_xml_block() {
-  local file="$1" fragment="$2" owner="$3" group="$4" tmp
+# Idempotent writer for Maven ~/.m2/settings.xml. Maven rejects a settings.xml
+# that repeats a section ("Duplicated tag: 'servers'"), so the Endor <server>
+# and <mirror> entries are merged INTO the user's existing <servers>/<mirrors>
+# sections, each wrapped in the ENDOR_XML_BLOCK markers:
+#   - Section present           → entry inserted as its FIRST child (Maven picks
+#                                 the first matching mirror, so ours wins for *)
+#   - Section self-closing      → expanded, then the entry inserted
+#   - Section absent            → whole section created before </settings>,
+#                                 markers around it so removal restores the file
+#   - Commented-out sections    → ignored (Maven's stock settings.xml has them)
+#   - File absent / blank       → minimal settings.xml scaffold created first
+#   - Existing Endor blocks     → all stripped first, including the pre-merge
+#                                 layout that added a second <servers>/<mirrors>
+#   - Malformed (no </settings>) or a section tag sharing its line with
+#     other markup (e.g. a one-line file) → warn and leave untouched
+#   - DRY_RUN=1                 → print intent, write nothing
+upsert_maven_settings() {
+  local file="$1" server="$2" mirror="$3" owner="$4" group="$5"
+  local src out srvfile mirfile actfile legacy=0 created_dir=0 dir rc=0
+
+  dir=$(dirname "$file")
+  src=$(mktemp); out=$(mktemp); srvfile=$(mktemp); mirfile=$(mktemp); actfile=$(mktemp)
+  printf '%s\n' "$server" > "$srvfile"
+  printf '%s\n' "$mirror" > "$mirfile"
+
+  if [[ -f "$file" ]] && grep -q '[^[:space:]]' "$file" 2>/dev/null; then
+    cp "$file" "$src"
+    # Pre-merge layout: one Endor block carrying its own <servers>/<mirrors>.
+    if awk -v s="$ENDOR_XML_BLOCK_START" -v e="$ENDOR_XML_BLOCK_END" '
+        index($0, s) { inb = 1; next }
+        index($0, e) { inb = 0; next }
+        inb && /<(servers|mirrors)[[:space:]]*>/ { found = 1 }
+        END { exit(found ? 0 : 1) }' "$src"; then
+      legacy=1
+    fi
+  else
+    printf '%s\n' \
+      '<?xml version="1.0" encoding="UTF-8"?>' \
+      '<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"' \
+      '          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"' \
+      '          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 http://maven.apache.org/xsd/settings-1.2.0.xsd">' \
+      '</settings>' > "$src"
+  fi
+
+  # Line-based like upsert_nuget_block: <servers>, <mirrors> and </settings>
+  # must each sit on their own line. Comments are tracked across lines because
+  # Maven's stock settings.xml keeps commented-out sections. Fragments are read
+  # from temp files with getline: BSD/macOS awk rejects a multi-line -v value.
+  # Exit 1 = no </settings>, 2 = a tag shares its line (unsupported layout).
+  awk -v s="$ENDOR_XML_BLOCK_START" -v e="$ENDOR_XML_BLOCK_END" \
+      -v srvfile="$srvfile" -v mirfile="$mirfile" -v actfile="$actfile" '
+    function indent_of(str) { match(str, /^[[:space:]]*/); return substr(str, 1, RLENGTH) }
+    function entries(sec, ind,   f, l) {
+      f = (sec == "servers") ? srvfile : mirfile
+      while ((getline l < f) > 0) print ind l
+      close(f)
+    }
+    function merged(sec, ind) { print ind s; entries(sec, ind); print ind e }
+    function created(sec) {
+      print "  " s; print "  <" sec ">"; entries(sec, "    "); print "  </" sec ">"; print "  " e
+      act[sec] = "create"
+    }
+    # The line with <!-- --> comments blanked out; incom carries across lines.
+    function active(str,   out, o) {
+      out = ""
+      while (str != "") {
+        if (incom) { o = index(str, "-->"); if (!o) return out; str = substr(str, o + 3); incom = 0 }
+        else       { o = index(str, "<!--"); if (!o) return out str; out = out substr(str, 1, o - 1) " "; str = substr(str, o + 4); incom = 1 }
+      }
+      return out
+    }
+    skip         { if (index($0, e)) skip = 0; next }
+    index($0, s) { if (!index($0, e)) skip = 1; next }
+    {
+      a = active($0)
+      if (a ~ /<\/settings[[:space:]]*>/) {
+        if (a !~ /^[[:space:]]*<\/settings[[:space:]]*>[[:space:]]*$/) bad = 1
+        else if (!closed) {
+          if (!("servers" in act)) created("servers")
+          if (!("mirrors" in act)) created("mirrors")
+          closed = 1
+        }
+        print; next
+      }
+      sec = ""
+      if (a ~ /<servers[[:space:]]*\/?>/) sec = "servers"
+      if (a ~ /<mirrors[[:space:]]*\/?>/) sec = (sec == "") ? "mirrors" : "both"
+      if (sec == "") { print; next }
+      if (sec == "both" || (sec in act) || a !~ ("^[[:space:]]*<" sec "[[:space:]]*/?>[[:space:]]*$")) { bad = 1; print; next }
+      ind = indent_of($0)
+      if (a ~ /\/>/) { print ind "<" sec ">"; merged(sec, ind "  "); print ind "</" sec ">"; act[sec] = "expand" }
+      else           { print;                 merged(sec, ind "  ");                         act[sec] = "merge" }
+    }
+    END {
+      for (sec in act) print sec, act[sec] > actfile
+      exit(bad ? 2 : closed ? 0 : 1)
+    }
+  ' "$src" > "$out" || rc=$?
+
+  if [[ "$rc" != "0" ]]; then
+    rm -f "$src" "$out" "$srvfile" "$mirfile" "$actfile"
+    if [[ "$rc" == "2" ]]; then
+      echo "[endor] WARNING: ${file}: <servers>, <mirrors> and </settings> must each be on their own line — left untouched." >&2
+    else
+      echo "[endor] WARNING: could not place Endor entries in ${file} (no </settings>?) — left untouched." >&2
+    fi
+    _ENDOR_WARNED=1
+    return 0
+  fi
 
   if [[ "${DRY_RUN:-0}" == "1" ]]; then
-    if [[ -f "$file" ]] && grep -qF "$ENDOR_XML_BLOCK_START" "$file" 2>/dev/null; then
-      echo "[dry-run]   action : REPLACE Endor block in settings.xml"
-    elif [[ -f "$file" ]]; then
-      echo "[dry-run]   action : INSERT Endor block before </settings>"
-    else
-      echo "[dry-run]   action : CREATE settings.xml with Endor block"
-    fi
-    echo "[dry-run]   file    : $file"
-    echo "$fragment" | sed 's/^/[dry-run]     /'
+    [[ -f "$file" ]] || echo "[dry-run]   action : CREATE settings.xml"
+    [[ "$legacy" == "1" ]] && echo "[dry-run]   action : REPLACE old Endor block (separate <servers>/<mirrors>) with merged entries"
+    while read -r sec how; do
+      case "$how" in
+        merge)  echo "[dry-run]   action : INSERT Endor entry at top of existing <${sec}>" ;;
+        expand) echo "[dry-run]   action : EXPAND <${sec}/> and insert Endor entry" ;;
+        create) echo "[dry-run]   action : CREATE <${sec}> with Endor entry before </settings>" ;;
+      esac
+    done < "$actfile"
+    echo "[dry-run]   file   : $file"
+    printf '%s\n%s\n' "$server" "$mirror" | sed 's/^/[dry-run]     /'
     echo ""
+    rm -f "$src" "$out" "$srvfile" "$mirfile" "$actfile"
     return 0
   fi
 
-  mkdir -p "$(dirname "$file")"
-
-  # Case 1: file does not exist -> write a complete minimal settings.xml
-  if [[ ! -f "$file" ]]; then
-    {
-      echo '<?xml version="1.0" encoding="UTF-8"?>'
-      echo '<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"'
-      echo '          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"'
-      echo '          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 http://maven.apache.org/xsd/settings-1.2.0.xsd">'
-      echo "$fragment"
-      echo '</settings>'
-    } > "$file"
-    chown "$owner:$group" "$file"; chmod 600 "$file"
-    return 0
-  fi
-
-  # Case 2: existing Endor block -> strip it first (preserve the rest)
-  if grep -qF "$ENDOR_XML_BLOCK_START" "$file" 2>/dev/null; then
-    tmp=$(mktemp)
-    awk -v s="$ENDOR_XML_BLOCK_START" -v e="$ENDOR_XML_BLOCK_END" '
-      index($0, s) { skip=1; next }
-      index($0, e) { skip=0; next }
-      !skip        { print }
-    ' "$file" > "$tmp"
-    mv "$tmp" "$file"
-  fi
-
-  # Case 3: insert the fresh fragment immediately before the first </settings>.
-  # The fragment is passed via a temp file and read with getline rather than
-  # `awk -v frag=...`, because BSD/macOS awk rejects a multi-line value in -v
-  # ("newline in string"). getline-from-file is portable across BSD and GNU awk.
-  local fragfile; fragfile=$(mktemp)
-  printf '%s\n' "$fragment" > "$fragfile"
-  tmp=$(mktemp)
-  awk -v fragfile="$fragfile" '
-    /<\/settings>/ && !done {
-      while ((getline line < fragfile) > 0) print line
-      close(fragfile)
-      done=1
-    }
-    { print }
-  ' "$file" > "$tmp"
-  mv "$tmp" "$file"
-  rm -f "$fragfile"
-
+  # A root-created ~/.m2 would break the user's local repository.
+  if [[ ! -d "$dir" ]]; then mkdir -p "$dir"; created_dir=1; fi
+  [[ "$created_dir" == "1" ]] && chown "$owner:$group" "$dir"
+  mv "$out" "$file"
+  rm -f "$src" "$srvfile" "$mirfile" "$actfile"
+  [[ "$legacy" == "1" ]] && echo "[endor] NOTE: replaced old Endor block in ${file} (duplicate <servers>/<mirrors>) with merged entries"
   chown "$owner:$group" "$file"; chmod 600 "$file"
 }
 
@@ -432,7 +500,7 @@ remove_block() {
 }
 
 # remove_xml_block <file> <owner> <group>
-# Strips the Endor XML fragment from settings.xml. If the file is left with an
+# Strips every Endor XML block from settings.xml. If the file is left with an
 # empty <settings> element (i.e. it was Endor-only), the whole file is deleted.
 remove_xml_block() {
   local file="$1" owner="$2" group="$3" tmp
@@ -455,8 +523,9 @@ remove_xml_block() {
     !skip        { print }
   ' "$file" > "$tmp"
 
-  # If only the empty XML scaffold remains, the file was Endor-only -> delete it
-  if ! grep -qE '<(server|mirror|profile|proxy|pluginGroup|repository)' "$tmp"; then
+  # Only the empty scaffold left (XML declaration + bare <settings>, no other
+  # content or comments) -> the file was Endor-only -> delete it.
+  if [[ -z "$(tr '\r\n' '  ' < "$tmp" | sed -e 's/<?xml[^>]*?>//' -e 's/<settings[^>]*>//' -e 's#</settings[[:space:]]*>##' -e 's/[[:space:]]//g')" ]]; then
     rm -f "$file" "$tmp"
     echo "[endor-remove] deleted (was empty) : $file"
   else
