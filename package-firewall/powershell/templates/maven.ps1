@@ -4,25 +4,35 @@
 # Config file written to the console user's Maven user-settings:
 #   %USERPROFILE%\.m2\settings.xml
 #
-# Block content is defined in shared/blocks/mavensettings.txt.
+# Entries are defined in shared/blocks/mavensettings_{server,mirror}.txt.
 # {{MAVEN_REGISTRY_URL}} is substituted at generation time. Credentials are NOT
 # baked in -- settings.xml references ${env.ENDOR_ATTR_USER} / ${env.ENDOR_API_SECRET},
 # which Maven expands at runtime from the env vars already set in HKCU:\Environment.
+#
+# Maven rejects a settings.xml with two <servers> or <mirrors> sections, so the
+# entries are merged into the user's existing sections -- see Invoke-UpsertMavenSettings.
 
 Write-Host '[endor-maven] -- Maven ----------------------------------------------------'
 
 $mavenSettings = Join-Path $UserHome '.m2\settings.xml'
 
-# Warn if the admin already defines a mirror outside an Endor block --
-# Maven mirror precedence could conflict and needs a human decision.
+# Warn if the admin already defines a mirror outside an Endor block -- ours is
+# placed first, but a mirror matching a repository id exactly still beats '*'.
 Test-XmlKeyConflict `
     -FilePath $mavenSettings `
     -Pattern  '<mirror>' `
     -Label    'existing <mirror> (Maven)'
 
-Invoke-UpsertXmlBlock `
+# A hand-copied endor-firewall entry outside our blocks would duplicate ours.
+Test-XmlKeyConflict `
     -FilePath $mavenSettings `
-    -Content  $MAVEN_BLOCK `
+    -Pattern  '<id>endor-firewall</id>' `
+    -Label    'endor-firewall entry outside the managed block (Maven) -- delete it'
+
+Invoke-UpsertMavenSettings `
+    -FilePath $mavenSettings `
+    -Server   $MAVEN_SERVER_BLOCK `
+    -Mirror   $MAVEN_MIRROR_BLOCK `
     -Username $ConsoleUser `
     -DryRun:$DryRun
 

@@ -45,7 +45,8 @@ shared/blocks/
 ├── pipconf.txt        ← pip.conf / pip.ini content
 ├── uvtoml.txt         ← uv.toml content
 ├── goenv.txt          ← go env file content  (GOPROXY)
-├── mavensettings.txt  ← ~/.m2/settings.xml fragment  (Maven mirror + server)
+├── mavensettings_server.txt  ← ~/.m2/settings.xml <server> entry  (merged into <servers>)
+├── mavensettings_mirror.txt  ← ~/.m2/settings.xml <mirror> entry  (merged into <mirrors>)
 ├── nugetconfig_sources.txt        ← NuGet.Config <packageSources> items  (clear + Endor source)
 ├── nugetconfig_credentials.txt    ← NuGet.Config <packageSourceCredentials> item
 └── nugetconfig_sourcemapping.txt  ← NuGet.Config <packageSourceMapping> items  (only when the section exists)

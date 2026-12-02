@@ -200,7 +200,8 @@ function Get-AllBlocks {
         (Get-BlockAssignment 'PIP_BLOCK'            (Join-Path $SharedBlocksDir 'pipconf.txt')),
         (Get-BlockAssignment 'UV_BLOCK'             (Join-Path $SharedBlocksDir 'uvtoml.txt')),
         (Get-BlockAssignment 'GO_BLOCK'             (Join-Path $SharedBlocksDir 'goenv.txt')),
-        (Get-BlockAssignment 'MAVEN_BLOCK'          (Join-Path $SharedBlocksDir 'mavensettings.txt')),
+        (Get-BlockAssignment 'MAVEN_SERVER_BLOCK'   (Join-Path $SharedBlocksDir 'mavensettings_server.txt')),
+        (Get-BlockAssignment 'MAVEN_MIRROR_BLOCK'   (Join-Path $SharedBlocksDir 'mavensettings_mirror.txt')),
         '# --',
         ''
     ) -join "`n"

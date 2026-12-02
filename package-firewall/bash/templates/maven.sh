@@ -4,26 +4,36 @@
 # Config file written to the console user's Maven user-settings:
 #     ~/.m2/settings.xml
 
-# Block content is defined in shared/blocks/mavensettings.txt.
+# Entries are defined in shared/blocks/mavensettings_{server,mirror}.txt.
 # {{MAVEN_REGISTRY_URL}} is substituted at generation time. Credentials are NOT
 # baked in -- settings.xml references env vars, which Maven expands at runtime
 # from the values provided by env.sh.
+#
+# Maven rejects a settings.xml with two <servers> or <mirrors> sections, so the
+# entries are merged into the user's existing sections -- see upsert_maven_settings.
 
 echo ""
 echo "[endor-maven] ── Maven ────────────────────────────────────────────────────────"
 
 MAVEN_SETTINGS="$USER_HOME/.m2/settings.xml"
 
-# warn if the admin already defines a mirror/server outside an Endor block --
-# Maven mirror precedence could conflict and needs a human decision.
+# warn if the admin already defines a mirror outside an Endor block -- ours is
+# placed first, but a mirror matching a repository id exactly still beats '*'.
 warn_if_xml_key_conflict \
     "$MAVEN_SETTINGS" \
     "<mirror>" \
     "existing <mirror> (Maven)"
 
-upsert_xml_block \
+# A hand-copied endor-firewall entry outside our blocks would duplicate ours.
+warn_if_xml_key_conflict \
     "$MAVEN_SETTINGS" \
-    "$MAVEN_BLOCK" \
+    "<id>endor-firewall</id>" \
+    "endor-firewall entry outside the managed block (Maven) -- delete it"
+
+upsert_maven_settings \
+    "$MAVEN_SETTINGS" \
+    "$MAVEN_SERVER_BLOCK" \
+    "$MAVEN_MIRROR_BLOCK" \
     "$CONSOLE_USER" \
     "$USER_GROUP"
 
