@@ -4,3 +4,9 @@
   <url>{{MAVEN_REGISTRY_URL}}</url>
   <mirrorOf>*</mirrorOf>
 </mirror>
+<mirror>
+  <id>endor-firewall</id>
+  <name>Endor Package Firewall</name>
+  <url>{{MAVEN_REGISTRY_URL}}</url>
+  <mirrorOf>central</mirrorOf>
+</mirror>
