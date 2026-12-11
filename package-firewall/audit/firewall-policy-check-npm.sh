@@ -444,13 +444,13 @@ classify() {
       case "$version" in
         "") skip="no version in the lockfile" ;;
         file:* | link:*) skip="local folder or file" ;;
-        git* | github:* | http:* | https:*) skip="not from a registry ($version)" ;;
+        git* | http:* | https:*) skip="not from a registry ($version)" ;;
       esac
     fi
     if [ -z "$skip" ]; then
       case "$resolved" in
         file:* | link:*) skip="local folder or file" ;;
-        git* | github:*) skip="not from a registry (git)" ;;
+        git*) skip="not from a registry (git)" ;;
       esac
     fi
     printf '%s\n' "$name$SEP$version$SEP$resolved$SEP$skip"
