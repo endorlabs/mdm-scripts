@@ -21,6 +21,7 @@ powershell/
 │   ├── maven.ps1            ← orchestration: .m2\settings.xml write (XML-aware)
 │   ├── nuget.ps1            ← orchestration: %APPDATA%\NuGet\NuGet.Config write (section-aware XML)
 │   ├── ruby.ps1             ← orchestration: .bundle\config (Bundler mirror) and .gemrc (gem source) writes
+│   ├── cargo.ps1            ← orchestration: .cargo\config.toml write (warns on a table it would repeat)
 │   ├── vscode.ps1           ← VS Code: product.json patch + scheduled remediation, HKLM policy
 │   └── remove.ps1           ← orchestration: sentinel block + registry env var removal
 └── out/                     ← generated scripts (gitignore this)
@@ -31,6 +32,7 @@ powershell/
         ├── endor-maven.ps1
         ├── endor-nuget.ps1
         ├── endor-ruby.ps1
+        ├── endor-cargo.ps1
         ├── endor-vscode.ps1
         ├── endor-all.ps1
         └── endor-remove.ps1
@@ -46,6 +48,7 @@ powershell/
 ├── mavensettings_mirror.txt ← %USERPROFILE%\.m2\settings.xml <mirror> entry  (merged into <mirrors>)
 ├── bundleconfig.txt         ← .bundle\config keys  (Bundler mirror)
 ├── gemrc.txt                ← .gemrc :sources: block  (gem)
+├── cargoconfig.txt          ← .cargo\config.toml [registries.endor], [source.crates-io] and [registry] tables  (Cargo)
 ├── nugetconfig_sources.txt        ← NuGet.Config <packageSources> items  (clear + Endor source)
 ├── nugetconfig_credentials.txt    ← NuGet.Config <packageSourceCredentials> item
 └── nugetconfig_sourcemapping.txt  ← NuGet.Config <packageSourceMapping> items  (only when the section exists)
@@ -130,6 +133,7 @@ Each script in `out/<namespace>/` is **fully self-contained** — no external fi
 | `endor-maven.ps1` | Team uses Java / Maven only |
 | `endor-nuget.ps1` | Team uses .NET / NuGet only |
 | `endor-ruby.ps1` | Team uses Ruby (Bundler, gem) only |
+| `endor-cargo.ps1` | Team uses Rust (Cargo) only |
 | `endor-vscode.ps1` | Team uses Microsoft VS Code Stable extensions |
 | `endor-all.ps1` | Team uses multiple ecosystems — single-script deploy |
 | `endor-vscode-disable-patch.ps1`, `endor-vscode-disable-policy.ps1` | Turning off one VS Code method, for example when switching to the other. They run as SYSTEM and need no signed-in user |
@@ -157,6 +161,7 @@ ENDOR_PYPI_URL                            = https://<key-id>:<secret>@factory.en
 POETRY_HTTP_BASIC_ENDOR_FIREWALL_USERNAME = <key-id>
 POETRY_HTTP_BASIC_ENDOR_FIREWALL_PASSWORD = <secret>
 BUNDLE_FACTORY__ENDORLABS__COM            = <attributed-user>:<secret>   (percent-encoded; Bundler reads any BUNDLE_* variable as a setting)
+CARGO_REGISTRIES_ENDOR_TOKEN              = Basic <ENDOR_AUTH_B64>   (Cargo sends it as the Authorization header to the endor registry)
 ```
 
 Config files reference these as `${ENDOR_...}` env var placeholders — the tools expand them at runtime from the process environment.
@@ -274,6 +279,33 @@ Windows differences:
 - **No root copy of `.gemrc`.** An elevated PowerShell keeps the user's `USERPROFILE`, so there is no `sudo gem install` case; the macOS script's `/var/root/.gemrc` has no Windows equivalent.
 - **Removal** deletes `BUNDLE_FACTORY__ENDORLABS__COM` from `HKCU:\Environment`, strips the Endor keys from `.bundle\config` (user keys kept) and restores or deletes `.gemrc`.
 - **Limits** (same as macOS): a project `.bundle\config` with its own mirror, `BUNDLE_IGNORE_CONFIG`, `gem install -s URL …` / `--config-file` / `--norc` / `GEMRC`, `gem sources --add https://rubygems.org/` until the next MDM run, a `.gem` already in the gem cache, `git:` / `path:` sources.
+
+---
+
+### `endor-cargo.ps1`
+
+Writes the `HKCU:\Environment` variables and Endor-managed blocks to:
+
+| File | Covers | Credentials |
+|---|---|---|
+| `%USERPROFILE%\.cargo\config.toml` (the legacy `.cargo\config` when that file exists, because Cargo then reads it instead) | `cargo build` / `fetch` / `add` / `update` / `install` and every other command that resolves or downloads crates from crates.io, under every toolchain rustup manages | `CARGO_REGISTRIES_ENDOR_TOKEN` in `HKCU:\Environment`. Cargo sends its value as the `Authorization` header |
+
+Needs Cargo 1.74 or newer, the first release that authenticates to a sparse registry.
+
+The block content and behaviour are identical to the macOS version (see [`bash/README.md`](../bash/README.md#endor-cargosh)).
+crates.io is *replaced* by the firewall's sparse registry, so `Cargo.toml` and `Cargo.lock` stay untouched.
+`[registry] default = "crates-io"` keeps `cargo search` and `cargo publish` working.
+A file that already sets `[registry]`, `[source.crates-io]` or `[registries.endor]` is left unchanged, with a warning and exit 1, because TOML allows a table once.
+
+Windows differences:
+- **The token reaches IDEs.**
+  It is an `HKCU` env var like the others, so rust-analyzer in Visual Studio Code, RustRover and build scripts inherit it.
+  The macOS "Dock / IDE gap" of `env.sh` does not exist here.
+  The take-effect rules of the registry env vars apply (new processes only; next sign-in when deployed as SYSTEM).
+- **Line endings.**
+  The file is written with CRLF, which Cargo accepts.
+- **Removal** deletes `CARGO_REGISTRIES_ENDOR_TOKEN` from `HKCU:\Environment` and strips the block from `.cargo\config.toml` and `.cargo\config`.
+- **Limits** (same as macOS): a project `.cargo\config.toml`, `cargo --config …` and `CARGO_*` environment variables, a relocated `CARGO_HOME`, `git` / `path` dependencies and other registries, a crate already in the registry cache, Cargo older than 1.74 (every fetch fails with a 401), `cargo info <crate>` inside a project that depends on that crate.
 
 ---
 
@@ -452,6 +484,7 @@ To change what gets written to a config file on target machines, edit the releva
 | `../shared/blocks/nugetconfig_sourcemapping.txt` | `%APPDATA%\NuGet\NuGet.Config` → `<packageSourceMapping>` (only when the section exists) |
 | `../shared/blocks/bundleconfig.txt` | `%USERPROFILE%\.bundle\config` |
 | `../shared/blocks/gemrc.txt` | `%USERPROFILE%\.gemrc` |
+| `../shared/blocks/cargoconfig.txt` | `%USERPROFILE%\.cargo\config.toml` → `[registries.endor]`, `[source.crates-io]` and `[registry]` |
 
 To change orchestration logic (which files get written, in what order), edit the relevant `templates/*.ps1` file directly.
 
@@ -462,7 +495,7 @@ Both support the same placeholder syntax as the macOS version:
 | `{{PLACEHOLDER}}` | Generation time by `generate.ps1` | Values baked into the config file (e.g. registry host) |
 | `${ENDOR_VAR}` | Runtime by the tool reading the config file | Credential values — resolved from registry env vars |
 
-Available placeholders: `{{API_KEY_ID}}`, `{{API_SECRET}}`, `{{NPM_REGISTRY_URL}}`, `{{NPM_REGISTRY_HOST}}`, `{{NPM_AUTH_B64}}`, `{{PYPI_URL}}`, `{{PIP_INDEX_URL}}`, `{{TRUSTED_HOST}}`, `{{GO_PROXY_URL}}`, `{{MAVEN_REGISTRY_URL}}`, `{{NUGET_SOURCE_URL}}`, `{{VSCODE_SERVICE_URL}}`, `{{NAMESPACE}}`, `{{FQDN}}`, and `{{ATTR_USER}}` (filled at install time by the templates that support it)
+Available placeholders: `{{API_KEY_ID}}`, `{{API_SECRET}}`, `{{NPM_REGISTRY_URL}}`, `{{NPM_REGISTRY_HOST}}`, `{{NPM_AUTH_B64}}`, `{{PYPI_URL}}`, `{{PIP_INDEX_URL}}`, `{{TRUSTED_HOST}}`, `{{GO_PROXY_URL}}`, `{{MAVEN_REGISTRY_URL}}`, `{{NUGET_SOURCE_URL}}`, `{{CARGO_INDEX_URL}}`, `{{VSCODE_SERVICE_URL}}`, `{{NAMESPACE}}`, `{{FQDN}}`, and `{{ATTR_USER}}` (filled at install time by the templates that support it)
 
 ---
 
@@ -508,8 +541,8 @@ Useful for validating what the script will do before deploying to devices.
 
 Deploy `endor-remove.ps1` to strip all Endor configuration from a machine. It:
 
-- Removes the sentinel block from `.npmrc`, `.yarnrc.yml`, `pip.ini`, `uv.toml`, the go env file, `.m2\settings.xml`, `NuGet.Config` and `.bundle\config`; restores `.gemrc` from `.gemrc.endor-bak` (or deletes it if Endor created it)
-- Deletes all `ENDOR_*`, `POETRY_HTTP_BASIC_ENDOR_FIREWALL_*` and `BUNDLE_<FIREWALL_HOST>` keys from `HKCU:\Environment`
+- Removes the sentinel block from `.npmrc`, `.yarnrc.yml`, `pip.ini`, `uv.toml`, the go env file, `.m2\settings.xml`, `NuGet.Config`, `.bundle\config` and `.cargo\config.toml`; restores `.gemrc` from `.gemrc.endor-bak` (or deletes it if Endor created it)
+- Deletes all `ENDOR_*`, `POETRY_HTTP_BASIC_ENDOR_FIREWALL_*`, `BUNDLE_<FIREWALL_HOST>` and `CARGO_REGISTRIES_ENDOR_TOKEN` keys from `HKCU:\Environment`
 - Stops and removes the VS Code scheduled task, then restores the stable defaults for the two managed gallery properties
 - Removes Endor's values from `HKLM\SOFTWARE\Policies\Microsoft\VSCode`, and the key if `endor-vscode.ps1` created it and nothing else is in it. If the machine has no record of setting the URL, it warns: Group Policy or Intune may set it again
 - Deletes config files that are empty after block removal
@@ -535,6 +568,7 @@ To remove only one VS Code method, deploy `endor-vscode-disable-patch.ps1` or
 | `NuGet.Config` | Contains `%ENDOR_*%` references only — no credentials baked in. ACL-restricted to owner. |
 | `.bundle\config` | Mirror keys only — no credentials baked in (the credential is the `BUNDLE_<HOST>` registry var). ACL-restricted to owner. |
 | `.gemrc` | Contains credentials in the source URL (gem cannot use env var references). ACL-restricted to owner; `gem sources`, `gem env` and `gem install -V` print it. |
+| `.cargo\config.toml` | Routing only, no credentials baked in (the token is the `CARGO_REGISTRIES_ENDOR_TOKEN` registry var). ACL-restricted to owner. |
 | VS Code `product.json` | Contains the authenticated `_ak/<token>` gallery URL and is readable by local users because VS Code must consume it. |
 | `%ProgramData%\Endor Labs\vscode-firewall` | ACL-restricted to SYSTEM and Administrators; contains the remediation worker, and the label it carried last (`attr-label`). |
 | `HKLM\SOFTWARE\Policies\Microsoft\VSCode` | Contains the authenticated `_ak/<token>` gallery URL and is readable by local users, like every policy key. |

@@ -56,6 +56,7 @@
 #   endor-maven.ps1    — Maven:      Maven (settings.xml -> %USERPROFILE%\.m2\settings.xml)
 #   endor-nuget.ps1    — .NET:       NuGet / dotnet (NuGet.Config -> %APPDATA%\NuGet\NuGet.Config)
 #   endor-ruby.ps1     — Ruby:       Bundler (mirror -> %USERPROFILE%\.bundle\config) . gem (source -> %USERPROFILE%\.gemrc)
+#   endor-cargo.ps1    -- Rust:       Cargo (source replacement -> %USERPROFILE%\.cargo\config.toml)
 #   endor-vscode.ps1   — VS Code:    extension gallery firewall + update watcher
 #   endor-all.ps1      — All of the above (single-script MDM deploy)
 #   endor-remove.ps1   — Offboarding: strips Endor config + registry env vars
@@ -199,6 +200,8 @@ $NUGET_SOURCE_URL   = "$FQDN/v1/namespaces/$ENDOR_NAMESPACE/firewall/nuget/v3/in
 $GEM_MIRROR_URL     = "$FQDN/v1/namespaces/$ENDOR_NAMESPACE/firewall/gem/"
 # Bundler keys credentials by host name: upper-case, '.' -> '__', '-' -> '___', no port. Mirrors generate.sh.
 $BUNDLE_HOST_KEY    = $TRUSTED_HOST.ToUpperInvariant().Replace('-', '___').Replace('.', '__')
+# Cargo takes the sparse protocol from the sparse+ prefix.
+$CARGO_INDEX_URL    = "sparse+$FQDN/v1/namespaces/$ENDOR_NAMESPACE/firewall/cargo/"
 $VSCODE_TOKEN =[System.Convert]::ToBase64String(
     [System.Text.Encoding]::UTF8.GetBytes("${ENDOR_API_KEY_ID}:${ENDOR_API_SECRET}")
 ).TrimEnd('=').Replace('+', '-').Replace('/', '_')
@@ -241,6 +244,7 @@ function Invoke-Substitute {
     $r = $r.Replace('{{NUGET_SOURCE_URL}}',   $NUGET_SOURCE_URL)
     $r = $r.Replace('{{GEM_MIRROR_URL}}',     $GEM_MIRROR_URL)
     $r = $r.Replace('{{BUNDLE_HOST_KEY}}',    $BUNDLE_HOST_KEY)
+    $r = $r.Replace('{{CARGO_INDEX_URL}}',    $CARGO_INDEX_URL)
     $r = $r.Replace('{{VSCODE_SERVICE_URL}}',  $VSCODE_SERVICE_URL)
     $r = $r.Replace('{{VSCODE_ENABLE_PATCH}}',  $VSCODE_ENABLE_PATCH)
     $r = $r.Replace('{{VSCODE_ENABLE_POLICY}}', $VSCODE_ENABLE_POLICY)
@@ -279,6 +283,7 @@ function Get-AllBlocks {
         (Get-BlockAssignment 'NUGET_SOURCEMAPPING_BLOCK' (Join-Path $SharedBlocksDir 'nugetconfig_sourcemapping.txt')),
         (Get-BlockAssignment 'BUNDLE_BLOCK'         (Join-Path $SharedBlocksDir 'bundleconfig.txt')),
         (Get-BlockAssignment 'GEMRC_BLOCK'          (Join-Path $SharedBlocksDir 'gemrc.txt')),
+        (Get-BlockAssignment 'CARGO_BLOCK'          (Join-Path $SharedBlocksDir 'cargoconfig.txt')),
         '# --',
         ''
     ) -join "`n"
@@ -413,6 +418,11 @@ Build-Script `
     (Join-Path $OutDir  'endor-ruby.ps1') `
     'Configures Ruby -- Bundler (%USERPROFILE%\.bundle\config) and gem (%USERPROFILE%\.gemrc) -- for Endor Package Firewall.'
 
+Build-Script `
+    (Join-Path $TmplDir 'cargo.ps1') `
+    (Join-Path $OutDir  'endor-cargo.ps1') `
+    'Configures Rust / Cargo (%USERPROFILE%\.cargo\config.toml) for Endor Package Firewall.'
+
 Build-SystemScript `
     (Join-Path $TmplDir 'vscode.ps1') `
     (Join-Path $OutDir  'endor-vscode.ps1') `
@@ -496,6 +506,9 @@ $_allParts = @(
     '# == Ruby ===============================================================',
     (Invoke-Substitute (Get-Content (Join-Path $TmplDir 'ruby.ps1') -Raw -Encoding UTF8)),
     '',
+    '# == Rust / Cargo =======================================================',
+    (Invoke-Substitute (Get-Content (Join-Path $TmplDir 'cargo.ps1') -Raw -Encoding UTF8)),
+    '',
     '# == VS Code extensions ==================================================',
     (Invoke-Substitute (Get-Content (Join-Path $TmplDir 'vscode.ps1') -Raw -Encoding UTF8)),
     '',
@@ -520,6 +533,7 @@ Write-Host ('   {0,-31}  {1}' -f 'endor-go.ps1',     'go modules (GOPROXY)')
 Write-Host ('   {0,-31}  {1}' -f 'endor-maven.ps1',  'maven (~\.m2\settings.xml)')
 Write-Host ('   {0,-31}  {1}' -f 'endor-nuget.ps1',  'nuget / dotnet (%APPDATA%\NuGet\NuGet.Config)')
 Write-Host ('   {0,-31}  {1}' -f 'endor-ruby.ps1',   'bundler (%USERPROFILE%\.bundle\config) . gem (%USERPROFILE%\.gemrc)')
+Write-Host ('   {0,-31}  {1}' -f 'endor-cargo.ps1',  'cargo (%USERPROFILE%\.cargo\config.toml)')
 Write-Host ('   {0,-31}  {1}' -f 'endor-vscode.ps1', 'VS Code extension gallery + update remediation')
 Write-Host ('   {0,-31}  {1}' -f 'endor-all.ps1',    'all of the above (single-script deploy)')
 Write-Host ('   {0,-31}  {1}' -f 'endor-remove.ps1', 'offboarding -- strips all Endor config + registry env vars')

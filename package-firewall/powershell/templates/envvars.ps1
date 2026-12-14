@@ -13,6 +13,7 @@
 # $ENDOR_PYPI_URL / $ENDOR_GO_PROXY_URL / $ENDOR_GEM_SOURCE_URL are NOT written
 # to HKCU (no runtime reader) — they only feed the literal fills in python.ps1 /
 # go.ps1 / ruby.ps1 below. BUNDLE_<HOST> is written: Bundler reads it as a setting.
+# CARGO_REGISTRIES_ENDOR_TOKEN is written: Cargo reads it as the token of its endor registry.
 
 Write-Host '[endor] -- environment variables ----------------------------------------'
 
@@ -36,6 +37,8 @@ $ENDOR_GO_PROXY_URL   = "https://${_attrUserEnc}:${_secretEnc}@{{FQDN_HOST}}/v1/
 $ENDOR_BUNDLE_CREDS   = "${_attrUserEnc}:${_secretEnc}"
 # gem: %USERPROFILE%\.gemrc source url carries the credentials (gemrc cannot expand env vars).
 $ENDOR_GEM_SOURCE_URL = "https://${_attrUserEnc}:${_secretEnc}@{{FQDN_HOST}}/v1/namespaces/{{NAMESPACE}}/firewall/gem/"
+# cargo: HKCU CARGO_REGISTRIES_ENDOR_TOKEN. Cargo sends the value as the Authorization header.
+$ENDOR_CARGO_TOKEN    = "Basic $ENDOR_AUTH_B64"
 
 Write-Host "[endor] user attribution -> $ENDOR_ATTR_LABEL"
 
@@ -49,6 +52,7 @@ $_envVars = [ordered]@{
     'POETRY_HTTP_BASIC_ENDOR_FIREWALL_USERNAME' = $ENDOR_ATTR_USER
     'POETRY_HTTP_BASIC_ENDOR_FIREWALL_PASSWORD' = $_secret
     'BUNDLE_{{BUNDLE_HOST_KEY}}'                = $ENDOR_BUNDLE_CREDS
+    'CARGO_REGISTRIES_ENDOR_TOKEN'              = $ENDOR_CARGO_TOKEN
 }
 
 foreach ($_name in $_envVars.Keys) {
