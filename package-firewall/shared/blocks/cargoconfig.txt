@@ -1,0 +1,6 @@
+[registries.endor]
+index = "{{CARGO_INDEX_URL}}"
+credential-provider = "cargo:token"
+
+[source.crates-io]
+replace-with = "endor"

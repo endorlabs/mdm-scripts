@@ -20,6 +20,7 @@ bash/
 │   ├── maven.sh             ← orchestration: ~/.m2/settings.xml write (XML-aware)
 │   ├── nuget.sh             ← orchestration: ~/.nuget/NuGet/NuGet.Config write (section-aware XML)
 │   ├── ruby.sh              ← orchestration: ~/.bundle/config (Bundler mirror) and ~/.gemrc (gem source) writes
+│   ├── cargo.sh             ← orchestration: ~/.cargo/config.toml write (TOML table-aware)
 │   ├── vscode.sh            ← VS Code: product.json patch + launchd/systemd remediation, policy.json
 │   └── remove.sh            ← orchestration: sentinel block removal
 └── out/                     ← generated scripts (gitignore this)
@@ -30,6 +31,7 @@ bash/
         ├── endor-maven.sh
         ├── endor-nuget.sh
         ├── endor-ruby.sh
+        ├── endor-cargo.sh
         ├── endor-vscode.sh
         ├── endor-all.sh
         └── endor-remove.sh
@@ -46,6 +48,8 @@ bash/
 ├── mavensettings_mirror.txt ← ~/.m2/settings.xml <mirror> entry  (merged into <mirrors>)
 ├── bundleconfig.txt         ← ~/.bundle/config keys  (Bundler mirror)
 ├── gemrc.txt                ← ~/.gemrc :sources: block  (gem)
+├── cargoconfig.txt          ← ~/.cargo/config.toml [registries.endor] and [source.crates-io] tables  (Cargo)
+├── cargoconfig_registry.txt ← ~/.cargo/config.toml [registry] default  (merged into an existing [registry] table)
 ├── nugetconfig_sources.txt        ← NuGet.Config <packageSources> items  (clear + Endor source)
 ├── nugetconfig_credentials.txt    ← NuGet.Config <packageSourceCredentials> item
 └── nugetconfig_sourcemapping.txt  ← NuGet.Config <packageSourceMapping> items  (only when the section exists)
@@ -125,6 +129,7 @@ Each script in `out/<namespace>/` carries all Endor configuration it needs. The 
 | `endor-maven.sh` | Team uses Java / Maven only |
 | `endor-nuget.sh` | Team uses .NET / NuGet only |
 | `endor-ruby.sh` | Team uses Ruby (Bundler, gem) only |
+| `endor-cargo.sh` | Team uses Rust (Cargo) only |
 | `endor-vscode.sh` | Team uses Microsoft VS Code Stable extensions |
 | `endor-all.sh` | Team uses multiple ecosystems — single-script deploy |
 | `endor-vscode-disable-patch.sh`, `endor-vscode-disable-policy.sh` | Turning off one VS Code method, for example when switching to the other |
@@ -152,6 +157,7 @@ export ENDOR_PYPI_URL="..."          # used by uv
 export POETRY_HTTP_BASIC_ENDOR_FIREWALL_USERNAME="..."
 export POETRY_HTTP_BASIC_ENDOR_FIREWALL_PASSWORD="..."
 export BUNDLE_FACTORY__ENDORLABS__COM="..."   # <attributed-user>:<secret>, percent-encoded — used by bundler
+export CARGO_REGISTRIES_ENDOR_TOKEN="..."     # "Basic <ENDOR_AUTH_B64>", sent as the Authorization header, used by cargo
 ```
 
 Shell profiles (`.zshrc`, `.bash_profile`, `.bashrc`) each get a one-line sentinel block that sources this file. Config files reference env vars rather than baking credentials — except pip and gem, which cannot expand env vars.
@@ -341,6 +347,87 @@ gem behaviour:
 - **Root.** The same block goes to root's `.gemrc` when the script runs as root, so `sudo gem install` and `sudo -H` / `sudo -i` are covered whatever the sudo policy does with `HOME`; root-run installs are attributed to the console user that was logged in at install time.
 - **Credentials** are literal and are shown by `gem sources`, `gem env` and `gem install -V` — the same exposure as pip/uv/go; the file is `0600`.
 - **Limits**: `gem install -s URL …` (appends a source), `--clear-sources -s URL`, `--config-file`, `--norc` and `GEMRC=…` override the file; `gem sources --add https://rubygems.org/` is live until the next MDM run; a `.gem` already in the gem cache installs without the `.gem` request (the index and gemspec are still fetched through the firewall); Bundler ignores `.gemrc` (it has its own mirror, above).
+
+---
+
+### `endor-cargo.sh`
+
+Writes `~/.config/endor/env.sh` and Endor-managed blocks to:
+
+| File | Covers | Credentials |
+|---|---|---|
+| `~/.cargo/config.toml` (the legacy `~/.cargo/config` when that file exists, because Cargo then reads it instead) | `cargo build` / `fetch` / `add` / `update` / `install` and every other command that resolves or downloads crates from crates.io, under every toolchain rustup manages | `CARGO_REGISTRIES_ENDOR_TOKEN` env var exported by `env.sh`. Cargo sends its value as the `Authorization` header |
+
+Needs Cargo 1.74 or newer, the first release that authenticates to a sparse registry.
+
+What ends up in the file (no secret, only the routing).
+`# BEGIN` and `# END` stand for the two marker lines shown under [Preserving existing configuration](#preserving-existing-configuration):
+
+```toml
+[build]
+jobs = 4                                  # pre-existing, kept
+# BEGIN
+[registries.endor]
+index = "sparse+https://factory.endorlabs.com/v1/namespaces/my-team/firewall/cargo/"
+credential-provider = "cargo:token"
+
+[source.crates-io]
+replace-with = "endor"
+
+[registry]
+default = "crates-io"
+# END
+```
+
+- **Source replacement, not a registry change.**
+  `replace-with` under `[source.crates-io]` sends every crates.io index and download request to the firewall's sparse registry.
+  `Cargo.toml` and `Cargo.lock` stay untouched, and the lockfile keeps naming crates.io with the same checksums.
+  Crates cached from crates.io before the install are fetched again through the firewall, because Cargo keeps one cache folder per registry.
+- **`registry.default` keeps `cargo search` and `cargo publish` working.**
+  Once crates.io is replaced, Cargo stops `cargo search`, `publish`, `owner` and `yank` with ``crates-io is replaced with remote registry endor; include `--registry endor` or `--registry crates-io` ``.
+  `default = "crates-io"` answers that for every command.
+  They use the crates.io API, which the firewall does not serve, with the developer's own crates.io token (`cargo login`).
+  The crates that `cargo publish` downloads for its verification build still come through the firewall.
+- **The token is an environment variable, not `credentials.toml`.**
+  `credential-provider = "cargo:token"` makes Cargo read `CARGO_REGISTRIES_ENDOR_TOKEN`, which `env.sh` exports as `Basic <ENDOR_AUTH_B64>`.
+  `cargo login` rewrites `~/.cargo/credentials.toml` and drops its comments, so an Endor block there would not survive.
+  The provider is set on the `endor` registry only, so the developer's `global-credential-providers` (macOS Keychain, 1Password) keep serving their other registries.
+- **An existing `[registry]` table is merged into.**
+  TOML allows a table once, so `default = "crates-io"` goes into a second Endor block right under the user's header:
+
+  ```toml
+  [registry]
+  # BEGIN
+  default = "crates-io"
+  # END
+  global-credential-providers = ["cargo:token", "cargo:macos-keychain"]
+  ```
+
+- **A user's `registry.default` is kept.**
+  A developer who set `default = "my-corp"` publishes there with a bare `cargo publish`, and replacing the value could send a private crate to crates.io.
+  The script prints a note and leaves it.
+- **Existing crates.io replacement** (a mirror, a vendored directory, Artifactory, Nexus): TOML also allows `[source.crates-io]` once, so the user's table is commented out line by line with `#endor-bak#` and restored on removal.
+  The first run warns and exits 1, so the MDM flags the machine.
+  The firewall fetches from crates.io itself, so a team that routes through its own registry should use the registry-side integration instead.
+  Later runs are silent, and a hand-made copy of the Endor tables is replaced without a warning.
+- **Layouts the script leaves alone.**
+  It works on whole `[table]` sections, so it does not edit a file that sets `registry`, `registries` or `source` another way: dotted keys or inline tables at the top of the file (`registry.default = "x"`, `source = { … }`), `crates-io` set under a bare `[source]`, `endor` set under a bare `[registries]`, a table written twice, or TOML that does not parse.
+  It warns, exits 1 and leaves the file unchanged.
+  Cargo does not use the firewall for that user until the file is fixed and the script runs again.
+- **Removal** strips both blocks, restores the disabled tables and deletes the file when nothing else is left in it.
+  The token goes with `env.sh`.
+- **Limits**:
+  - Only processes that source `env.sh` have the token.
+    An IDE launched from the Dock (rust-analyzer, RustRover), a launchd job or cron fails closed with ``no token found for `endor` ``, never a silent bypass.
+  - A `.cargo/config.toml` in a project or any folder above it wins over the user file key by key.
+    A repo that sets its own `[source.crates-io]`, for example after `cargo vendor`, does not use the firewall.
+  - `cargo --config …` and `CARGO_*` environment variables override the file, and a relocated `CARGO_HOME` is not followed: the script writes `~/.cargo`.
+  - `git` and `path` dependencies and other registries (`[registries.<name>]`) are not crates.io and are not routed.
+  - A crate already downloaded through the firewall stays in `~/.cargo/registry/cache` and is not checked again.
+  - Cargo older than 1.74 never sends the token: every fetch fails with a 401, nothing is downloaded.
+  - On recent Cargo, `cargo info <crate>` inside a project that already depends on that crate still asks for `--registry crates-io`.
+  - Root's `~/.cargo` is not written, so `sudo cargo …` under a `HOME` reset to root's is not covered.
+  - A symlinked `config.toml` (dotfile managers) is replaced by a regular file.
 
 ---
 
@@ -646,6 +733,8 @@ To change what gets written to a config file on target machines, edit the releva
 | `../shared/blocks/nugetconfig_sources.txt` | `~/.nuget/NuGet/NuGet.Config` → `<packageSources>` |
 | `../shared/blocks/nugetconfig_credentials.txt` | `~/.nuget/NuGet/NuGet.Config` → `<packageSourceCredentials>` |
 | `../shared/blocks/nugetconfig_sourcemapping.txt` | `~/.nuget/NuGet/NuGet.Config` → `<packageSourceMapping>` (only when the section exists) |
+| `../shared/blocks/cargoconfig.txt` | `~/.cargo/config.toml` → `[registries.endor]` and `[source.crates-io]` |
+| `../shared/blocks/cargoconfig_registry.txt` | `~/.cargo/config.toml` → `[registry]` (merged into an existing table) |
 
 To change orchestration logic (which files get written, in what order, with what warnings), edit the relevant `templates/*.sh` file directly.
 
@@ -656,7 +745,7 @@ Both support `{{PLACEHOLDER}}` substitution at generation time and `${ENDOR_VAR}
 | `{{PLACEHOLDER}}` | Generation time by `generate.sh` | Values baked into the config file (e.g. registry host in a key position) |
 | `${ENDOR_VAR}` | Runtime by the tool reading the config file | Credential values — kept out of config files, resolved from `env.sh` |
 
-Available placeholders: `{{API_KEY_ID}}`, `{{API_SECRET}}`, `{{NPM_REGISTRY_URL}}`, `{{NPM_REGISTRY_HOST}}`, `{{NPM_AUTH_B64}}`, `{{PYPI_URL}}`, `{{PIP_INDEX_URL}}`, `{{TRUSTED_HOST}}`, `{{GO_PROXY_URL}}`, `{{MAVEN_REGISTRY_URL}}`, `{{NUGET_SOURCE_URL}}`, `{{VSCODE_SERVICE_URL}}`, `{{NAMESPACE}}`, `{{FQDN}}`, and `{{ATTR_USER}}` (filled at install time by the templates that support it)
+Available placeholders: `{{API_KEY_ID}}`, `{{API_SECRET}}`, `{{NPM_REGISTRY_URL}}`, `{{NPM_REGISTRY_HOST}}`, `{{NPM_AUTH_B64}}`, `{{PYPI_URL}}`, `{{PIP_INDEX_URL}}`, `{{TRUSTED_HOST}}`, `{{GO_PROXY_URL}}`, `{{MAVEN_REGISTRY_URL}}`, `{{NUGET_SOURCE_URL}}`, `{{CARGO_INDEX_URL}}`, `{{VSCODE_SERVICE_URL}}`, `{{NAMESPACE}}`, `{{FQDN}}`, and `{{ATTR_USER}}` (filled at install time by the templates that support it)
 
 ---
 
@@ -732,6 +821,7 @@ remove_block() {
 | `.npmrc`, `.yarnrc.yml`, `uv.toml` | Contain `${VAR}` references only — no credentials baked in. |
 | `~/.m2/settings.xml` | Contains `${env.*}` references only — no credentials baked in. File is `chmod 600`. |
 | `~/.nuget/NuGet/NuGet.Config` | Contains `%ENDOR_*%` references only — no credentials baked in (unless you opt into the `{{ATTR_USER}}` / `{{API_SECRET}}` fill). File is `chmod 600`. |
+| `~/.cargo/config.toml` | Routing only, no credentials baked in. The token is `CARGO_REGISTRIES_ENDOR_TOKEN` in `env.sh`. File is `chmod 600`. |
 | VS Code `product.json` | Contains the authenticated `_ak/<token>` gallery URL and is readable by local users because VS Code must consume it. |
 | VS Code worker state | Root-owned (`0700`) and contains the generated remediation worker. |
 | `/etc/vscode/policy.json` | Contains the authenticated `_ak/<token>` gallery URL and is readable by local users (`0644`) because VS Code must read it. |
