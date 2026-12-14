@@ -215,7 +215,6 @@ function Invoke-UpsertBlock {
 
     $final = [System.Collections.Generic.List[string]]::new()
     foreach ($line in $outside) { $final.Add($line) }
-    $final.Add('')
     $final.Add($ENDOR_BLOCK_START)
     foreach ($line in $contentLines) { $final.Add($line) }
     $final.Add($ENDOR_BLOCK_END)
@@ -326,7 +325,6 @@ function Invoke-UpsertBlockPip {
     } else {
         $final = [System.Collections.Generic.List[string]]::new()
         foreach ($line in $outside) { $final.Add($line) }
-        $final.Add('')
         $final.Add($ENDOR_BLOCK_START)
         foreach ($line in $contentLines) { $final.Add($line) }
         $final.Add($ENDOR_BLOCK_END)
