@@ -4,3 +4,6 @@ credential-provider = "cargo:token"
 
 [source.crates-io]
 replace-with = "endor"
+
+[registry]
+default = "crates-io"

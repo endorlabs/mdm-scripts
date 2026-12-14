@@ -20,7 +20,7 @@ bash/
 │   ├── maven.sh             ← orchestration: ~/.m2/settings.xml write (XML-aware)
 │   ├── nuget.sh             ← orchestration: ~/.nuget/NuGet/NuGet.Config write (section-aware XML)
 │   ├── ruby.sh              ← orchestration: ~/.bundle/config (Bundler mirror) and ~/.gemrc (gem source) writes
-│   ├── cargo.sh             ← orchestration: ~/.cargo/config.toml write (TOML table-aware)
+│   ├── cargo.sh             ← orchestration: ~/.cargo/config.toml write (warns on a table it would repeat)
 │   ├── vscode.sh            ← VS Code: product.json patch + launchd/systemd remediation, policy.json
 │   └── remove.sh            ← orchestration: sentinel block removal
 └── out/                     ← generated scripts (gitignore this)
@@ -48,8 +48,7 @@ bash/
 ├── mavensettings_mirror.txt ← ~/.m2/settings.xml <mirror> entry  (merged into <mirrors>)
 ├── bundleconfig.txt         ← ~/.bundle/config keys  (Bundler mirror)
 ├── gemrc.txt                ← ~/.gemrc :sources: block  (gem)
-├── cargoconfig.txt          ← ~/.cargo/config.toml [registries.endor] and [source.crates-io] tables  (Cargo)
-├── cargoconfig_registry.txt ← ~/.cargo/config.toml [registry] default  (merged into an existing [registry] table)
+├── cargoconfig.txt          ← ~/.cargo/config.toml [registries.endor], [source.crates-io] and [registry] tables  (Cargo)
 ├── nugetconfig_sources.txt        ← NuGet.Config <packageSources> items  (clear + Endor source)
 ├── nugetconfig_credentials.txt    ← NuGet.Config <packageSourceCredentials> item
 └── nugetconfig_sourcemapping.txt  ← NuGet.Config <packageSourceMapping> items  (only when the section exists)
@@ -392,29 +391,12 @@ default = "crates-io"
   `credential-provider = "cargo:token"` makes Cargo read `CARGO_REGISTRIES_ENDOR_TOKEN`, which `env.sh` exports as `Basic <ENDOR_AUTH_B64>`.
   `cargo login` rewrites `~/.cargo/credentials.toml` and drops its comments, so an Endor block there would not survive.
   The provider is set on the `endor` registry only, so the developer's `global-credential-providers` (macOS Keychain, 1Password) keep serving their other registries.
-- **An existing `[registry]` table is merged into.**
-  TOML allows a table once, so `default = "crates-io"` goes into a second Endor block right under the user's header:
-
-  ```toml
-  [registry]
-  # BEGIN
-  default = "crates-io"
-  # END
-  global-credential-providers = ["cargo:token", "cargo:macos-keychain"]
-  ```
-
-- **A user's `registry.default` is kept.**
-  A developer who set `default = "my-corp"` publishes there with a bare `cargo publish`, and replacing the value could send a private crate to crates.io.
-  The script prints a note and leaves it.
-- **Existing crates.io replacement** (a mirror, a vendored directory, Artifactory, Nexus): TOML also allows `[source.crates-io]` once, so the user's table is commented out line by line with `#endor-bak#` and restored on removal.
-  The first run warns and exits 1, so the MDM flags the machine.
-  The firewall fetches from crates.io itself, so a team that routes through its own registry should use the registry-side integration instead.
-  Later runs are silent, and a hand-made copy of the Endor tables is replaced without a warning.
-- **Layouts the script leaves alone.**
-  It works on whole `[table]` sections, so it does not edit a file that sets `registry`, `registries` or `source` another way: dotted keys or inline tables at the top of the file (`registry.default = "x"`, `source = { … }`), `crates-io` set under a bare `[source]`, `endor` set under a bare `[registries]`, a table written twice, or TOML that does not parse.
-  It warns, exits 1 and leaves the file unchanged.
-  Cargo does not use the firewall for that user until the file is fixed and the script runs again.
-- **Removal** strips both blocks, restores the disabled tables and deletes the file when nothing else is left in it.
+- **A file that already sets one of these tables is left alone.**
+  TOML allows a table once, so the user's own `[registry]`, `[source.crates-io]` or `[registries.endor]`, or the same keys written as `registry.default = …`, would make the file invalid next to the block.
+  The script warns, exits 1 so the MDM flags the machine, and leaves the file unchanged.
+  Cargo does not use the firewall for that user until those settings are removed and the script runs again.
+  A mirror or Artifactory set as the crates.io replacement lands here too, and a team that routes through its own registry should use the registry-side integration instead.
+- **Removal** strips the block and deletes the file when nothing else is left in it.
   The token goes with `env.sh`.
 - **Limits**:
   - Only processes that source `env.sh` have the token.
@@ -733,8 +715,7 @@ To change what gets written to a config file on target machines, edit the releva
 | `../shared/blocks/nugetconfig_sources.txt` | `~/.nuget/NuGet/NuGet.Config` → `<packageSources>` |
 | `../shared/blocks/nugetconfig_credentials.txt` | `~/.nuget/NuGet/NuGet.Config` → `<packageSourceCredentials>` |
 | `../shared/blocks/nugetconfig_sourcemapping.txt` | `~/.nuget/NuGet/NuGet.Config` → `<packageSourceMapping>` (only when the section exists) |
-| `../shared/blocks/cargoconfig.txt` | `~/.cargo/config.toml` → `[registries.endor]` and `[source.crates-io]` |
-| `../shared/blocks/cargoconfig_registry.txt` | `~/.cargo/config.toml` → `[registry]` (merged into an existing table) |
+| `../shared/blocks/cargoconfig.txt` | `~/.cargo/config.toml` → `[registries.endor]`, `[source.crates-io]` and `[registry]` |
 
 To change orchestration logic (which files get written, in what order, with what warnings), edit the relevant `templates/*.sh` file directly.
 

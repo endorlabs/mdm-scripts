@@ -30,8 +30,7 @@
 #     root's .gemrc     (same; only when running as root)
 #
 #   Rust / Cargo:
-#     ~/.cargo/config.toml  (Endor blocks removed, tables disabled with '#endor-bak#' restored.
-#                            The token is in env.sh.)
+#     ~/.cargo/config.toml  (Endor block removed. The token is in env.sh.)
 #     ~/.cargo/config       (same, the legacy file Cargo reads instead when it exists)
 #
 #   VS Code:
@@ -193,7 +192,6 @@ if [[ -n "$CONSOLE_USER" ]]; then
   echo ""
   echo "[endor-remove] ── Rust / Cargo ────────────────────────────────────────────────"
 
-  # remove_block also restores the tables disabled with '#endor-bak#' at install time
   for cargo_config in \
     "$USER_HOME/.cargo/config.toml" \
     "$USER_HOME/.cargo/config"; do

@@ -51,8 +51,7 @@ shared/blocks/
 ├── mavensettings_mirror.txt  ← ~/.m2/settings.xml <mirror> entry  (merged into <mirrors>)
 ├── bundleconfig.txt   ← ~/.bundle/config keys  (Bundler mirror; credentials come from env.sh / HKCU)
 ├── gemrc.txt          ← ~/.gemrc :sources: block  (gem)
-├── cargoconfig.txt    ← ~/.cargo/config.toml [registries.endor] and [source.crates-io] tables  (Cargo; the token comes from env.sh / HKCU)
-├── cargoconfig_registry.txt  ← ~/.cargo/config.toml [registry] default  (merged into an existing [registry] table)
+├── cargoconfig.txt    ← ~/.cargo/config.toml [registries.endor], [source.crates-io] and [registry] tables  (Cargo; the token comes from env.sh / HKCU)
 ├── nugetconfig_sources.txt        ← NuGet.Config <packageSources> items  (clear + Endor source)
 ├── nugetconfig_credentials.txt    ← NuGet.Config <packageSourceCredentials> item
 └── nugetconfig_sourcemapping.txt  ← NuGet.Config <packageSourceMapping> items  (only when the section exists)

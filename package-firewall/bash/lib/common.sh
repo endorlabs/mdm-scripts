@@ -48,11 +48,8 @@
 #   remove_gemrc            <file> <mirror_url> <owner> <group>
 #                                              — restores <file>.endor-bak, or deletes a file Endor created
 #   warn_if_gemrc_source_override <file>...   — warns on gem:/install: defaults carrying --source/-s/--clear-sources
-#   cargo_config_path      <cargo_home>       - the user config file Cargo reads: legacy config when present, else config.toml
-#   upsert_cargo_config     <file> <content> <registry_content> <owner> <group>
-#                                              - ~/.cargo/config.toml writer. Disables a user table the block
-#                                                redefines with '#endor-bak#' and merges <registry_content>
-#                                                into an existing [registry] table. remove_block undoes it.
+#   cargo_config_path       <cargo_home>       - the user config file Cargo reads: legacy config when present, else config.toml
+#   warn_if_cargo_table_conflict <file>        - warns and returns 1 when the file already sets a table the Cargo block adds
 
 # Sentinel markers — identical across all config files so re-runs and remove work reliably
 ENDOR_BLOCK_START="# ===== BEGIN ENDOR PACKAGE FIREWALL (managed — do not edit) ====="
@@ -1093,235 +1090,27 @@ warn_if_gemrc_source_override() {
 }
 
 # ── Cargo (~/.cargo/config.toml) helpers ──────────────────────────────────────
-# TOML allows a table once and Cargo refuses a config file that repeats one, so
-# the Endor tables cannot simply be appended next to the user's own.
-# The token is not in this file. env.sh exports it, because `cargo login` rewrites
-# credentials.toml from memory and drops every comment.
 
 # cargo_config_path <cargo_home>
 # Cargo reads <cargo_home>/config instead of config.toml when that legacy file exists.
-# A config that is only a link to config.toml counts as config.toml.
 cargo_config_path() {
-  local cargo_home="$1"
-  if [[ -f "$cargo_home/config" && ! "$cargo_home/config" -ef "$cargo_home/config.toml" ]]; then
-    printf '%s' "$cargo_home/config"
-  else
-    printf '%s' "$cargo_home/config.toml"
-  fi
+  if [[ -f "$1/config" ]]; then printf '%s' "$1/config"; else printf '%s' "$1/config.toml"; fi
 }
 
-# upsert_cargo_config <file> <content> <registry_content> <owner> <group>
-#   - <content> tables            → one Endor block at the end of the file
-#   - User table of the same name → every line disabled with '#endor-bak#' (remove_block restores them)
-#   - User [registry] table       → <registry_content> keys go in a second block right under its header
-#   - Key the user already sets   → left alone
-#   - No user [registry] table    → <registry_content> joins the block at the end
-#   - Dotted keys or inline tables for registry / registries / source, or TOML that
-#     cannot be read line by line → warn and leave untouched
-#   - DRY_RUN=1                   → print intent, write nothing
-upsert_cargo_config() {
-  local file="$1" content="$2" registry_content="$3" owner="$4" group="$5"
-  local dir src out contentfile registryfile notes action rc=0 what name detail replaced=0
-
-  dir=$(dirname "$file")
-  src=$(mktemp); out=$(mktemp); contentfile=$(mktemp); registryfile=$(mktemp); notes=$(mktemp)
-  # Fragments via temp file + getline: BSD awk rejects multi-line -v values.
-  printf '%s\n' "$content" > "$contentfile"
-  printf '%s\n' "$registry_content" > "$registryfile"
-
-  if [[ ! -f "$file" ]]; then                                   action="CREATE file with Endor block"
-  elif grep -qF "$ENDOR_BLOCK_START" "$file" 2>/dev/null; then  action="REPLACE existing Endor block"
-  else                                                          action="APPEND Endor block to existing file"
-  fi
-  if [[ -f "$file" ]]; then
-    awk -v s="$ENDOR_BLOCK_START" -v e="$ENDOR_BLOCK_END" '
-      index($0, s) { skip = 1; next }
-      index($0, e) { skip = 0; next }
-      !skip        { print }
-    ' "$file" > "$src"
-  fi
-
-  # Lines the user disabled earlier start with #endor-bak#, so they read as comments here.
-  awk -v s="$ENDOR_BLOCK_START" -v e="$ENDOR_BLOCK_END" -v cf="$contentfile" -v rf="$registryfile" \
-      -v notes="$notes" -v sq="'" '
-    # key(t): the first key of t, bare or quoted. klen is how much of t it takes, 0 when t does not start with a key.
-    function key(t,   lead, c, i, n) {
-      klen = 0
-      lead = t; sub(/^[ \t]+/, "", lead); lead = length(t) - length(lead)
-      t = substr(t, lead + 1); c = substr(t, 1, 1)
-      if (c == "\"" || c == sq) {
-        n = length(t)
-        for (i = 2; i <= n; i++) {
-          if (c == "\"" && substr(t, i, 1) == "\\") { i++; continue }
-          if (substr(t, i, 1) == c) { klen = lead + i; return substr(t, 2, i - 2) }
-        }
-        return ""
-      }
-      if (match(t, /^[A-Za-z0-9_-]+/)) { klen = lead + RLENGTH; return substr(t, 1, RLENGTH) }
-      return ""
-    }
-    # table(line): the path of a [table] header, keys joined by SUBSEP. A [[table]] header gets "[" in front. "" when it is not a header.
-    function table(line,   t, seg, path, arr) {
-      t = line; sub(/^[ \t]+/, "", t); sub(/\r$/, "", t)
-      if (substr(t, 1, 1) != "[") return ""
-      t = substr(t, 2); arr = 0
-      if (substr(t, 1, 1) == "[") { arr = 1; t = substr(t, 2) }
-      path = ""
-      for (;;) {
-        seg = key(t); if (klen == 0) return ""
-        t = substr(t, klen + 1); sub(/^[ \t]+/, "", t)
-        path = (path == "" ? seg : path SUBSEP seg)
-        if (substr(t, 1, 1) != ".") break
-        t = substr(t, 2)
-      }
-      if (substr(t, 1, arr + 1) != (arr ? "]]" : "]")) return ""
-      if (substr(t, arr + 2) !~ /^[ \t]*(#.*)?$/) return ""
-      return (arr ? "[" : "") path
-    }
-    function dotted(path) { gsub(SUBSEP, ".", path); return path }
-    function trimmed(line) { gsub(/^[ \t]+|[ \t\r]+$/, "", line); return line }
-    function fail(why) { if (bad == "") bad = why }
-    # scan(line): follows strings, arrays and inline tables, so a value that spans lines is never read as a header.
-    function scan(line,   i, n, c, three) {
-      n = length(line); i = 1
-      while (i <= n) {
-        c = substr(line, i, 1); three = substr(line, i, 3)
-        if (ml != "") {
-          if (three == ml) { ml = ""; i += 3 }
-          else if (c == "\\" && ml == "\"\"\"") i += 2
-          else i++
-          continue
-        }
-        if (c == "#") return
-        if (three == "\"\"\"" || three == sq sq sq) { ml = three; i += 3; continue }
-        if (c == "\"" || c == sq) {
-          for (i++; i <= n && substr(line, i, 1) != c; i++) if (c == "\"" && substr(line, i, 1) == "\\") i++
-          if (i > n) { fail("line " NR " has a string that is not closed"); return }
-        }
-        else if (c == "[" || c == "{") depth++
-        else if (c == "]" || c == "}") { if (--depth < 0) { fail("line " NR " closes a bracket that is not open"); return } }
-        i++
-      }
-    }
-    BEGIN {
-      while ((getline l < cf) > 0) {
-        block[++nblock] = l; ours[trimmed(l)] = 1
-        t = table(l)
-        if (t != "") { own[t] = 1; split(t, part, SUBSEP); top[part[1]] = 1 }
-      }
-      close(cf)
-      while ((getline l < rf) > 0) {
-        reg[++nreg] = l
-        t = table(l)
-        if (t != "") { regtable = t; top[t] = 1; continue }
-        k = key(l); if (klen > 0) regkey[nreg] = k
-      }
-      close(rf)
-      cur = ""; depth = 0; ml = ""; bad = ""
-    }
-    {
-      L[NR] = $0
-      line = $0
-      # A byte order mark hides the first header. Cargo accepts it.
-      if (NR == 1) sub(/^[^ -~\t]+/, "", line)
-      if (ml == "" && depth == 0) {
-        t = line; sub(/^[ \t]+/, "", t)
-        if (substr(t, 1, 1) == "[") {
-          cur = table(line)
-          if (cur == "") fail("line " NR " is not a table header")
-          else if (substr(cur, 1, 1) == "[" && ((substr(cur, 2) in own) || substr(cur, 2) == regtable))
-            fail("[[" dotted(substr(cur, 2)) "]] is an array of tables")
-          else if (cur == regtable) { if (regline) fail("[" dotted(cur) "] is there twice"); regline = NR }
-          T[NR] = cur; H[NR] = 1
-          next
-        }
-        k = key(line)
-        if (klen > 0 && substr(line, klen + 1) ~ /^[ \t]*[.=]/) {
-          if (cur == "" && (k in top)) fail("\"" k "\" is set with a dotted key or an inline table at the top of the file")
-          else if ((cur SUBSEP k) in own) fail("\"" k "\" is set with a dotted key or an inline table under [" dotted(cur) "]")
-          else if (cur == regtable) have[k] = 1
-        }
-      }
-      T[NR] = cur
-      scan(line)
-    }
-    END {
-      if (bad == "" && (ml != "" || depth != 0)) bad = "a value is not closed at the end of the file"
-      if (bad != "") { print "unsupported " bad > notes; exit 2 }
-      nmiss = 0
-      for (i = 1; i <= nreg; i++) {
-        if (!(i in regkey)) continue
-        if (regkey[i] in have) print "kept " dotted(regtable) "." regkey[i] > notes
-        else miss[++nmiss] = reg[i]
-      }
-      # A user table that says what the block says is a hand-made copy, any other one is a different setup.
-      for (i = 1; i <= NR; i++) {
-        active[i] = ((T[i] in own) && L[i] !~ /^[ \t\r]*(#.*)?$/)
-        if (H[i]) head = i
-        if (active[i] && !(trimmed(L[i]) in ours)) differs[head] = 1
-      }
-      for (i = 1; i <= NR; i++) {
-        if (active[i]) {
-          print "#endor-bak#" L[i]
-          if (H[i]) print "disabled " dotted(T[i]) " " (differs[i] ? "other" : "same") > notes
-        } else print L[i]
-        if (i == regline && nmiss > 0) {
-          print s; for (j = 1; j <= nmiss; j++) print miss[j]; print e
-          print "merged " dotted(regtable) > notes
-        }
-      }
-      print s
-      for (i = 1; i <= nblock; i++) print block[i]
-      if (!regline) { print ""; for (i = 1; i <= nreg; i++) print reg[i] }
-      print e
-    }
-  ' "$src" > "$out" || rc=$?
-
-  if [[ "$rc" != "0" ]]; then
-    echo "[endor] WARNING: ${file} has a layout this script cannot merge ($(sed -n 's/^unsupported //p' "$notes")) - left untouched." >&2
-    echo "[endor]          Cargo does NOT use the firewall for this user. Write registry, registries and source as [table] sections and run this again." >&2
-    _ENDOR_WARNED=1
-    rm -f "$src" "$out" "$contentfile" "$registryfile" "$notes"
-    return 0
-  fi
-
-  if [[ "${DRY_RUN:-0}" == "1" ]]; then
-    echo "[dry-run]   action : $action"
-    while read -r what name detail; do
-      case "$what" in
-        disabled) echo "[dry-run]   note   : existing [${name}] disabled via '#endor-bak#' (restored on removal)" ;;
-        merged)   echo "[dry-run]   note   : [${name}] keys merged into the existing [${name}] table" ;;
-        kept)     echo "[dry-run]   note   : existing ${name} kept" ;;
-      esac
-    done < "$notes"
-    echo "[dry-run]   file   : $file"
-    echo "[dry-run]   content:"
-    awk -v s="$ENDOR_BLOCK_START" -v e="$ENDOR_BLOCK_END" '
-      index($0, s) { inblock = 1; next }
-      index($0, e) { inblock = 0; next }
-      inblock      { print "[dry-run]     " $0 }
-    ' "$out"
-    echo ""
-    rm -f "$src" "$out" "$contentfile" "$registryfile" "$notes"
-    return 0
-  fi
-
-  # A root-created ~/.cargo would break the user's registry cache and cargo install.
-  if [[ ! -d "$dir" ]]; then mkdir -p "$dir"; chown "$owner:$group" "$dir"; fi
-  mv "$out" "$file"; chown "$owner:$group" "$file"; chmod 600 "$file"
-
-  while read -r what name detail; do
-    case "$what" in
-      disabled)
-        echo "[endor] NOTE: existing [${name}] in ${file} disabled with '#endor-bak#' (restored on removal)"
-        if [[ "$name" == "source.crates-io" && "$detail" == "other" ]]; then replaced=1; fi ;;
-      kept) echo "[endor] NOTE: ${name} in ${file} is already set and stays as it is" ;;
-    esac
-  done < "$notes"
-  if [[ "$replaced" == "1" ]]; then
-    echo "[endor] WARNING: ${file} already replaced crates-io with another source - that table is disabled and Cargo now uses the firewall." >&2
-    echo "[endor]          Customers routing through a registry should use the registry-side integration." >&2
-    _ENDOR_WARNED=1
-  fi
-  rm -f "$src" "$contentfile" "$registryfile" "$notes"
+# warn_if_cargo_table_conflict <file>
+# Warns and returns 1 when <file> sets [registry], [source.crates-io] or [registries.endor] outside
+# the Endor block. TOML allows a table once, so appending the block would break every cargo command.
+warn_if_cargo_table_conflict() {
+  local file="$1" line
+  [[ -f "$file" ]] || return 0
+  line=$(awk -v start="$ENDOR_BLOCK_START" -v end="$ENDOR_BLOCK_END" '
+    index($0, start) { skip=1; next }
+    index($0, end)   { skip=0; next }
+    !skip && /^[[:space:]]*\[?[[:space:]]*(registry|source\.crates-io|registries\.endor)[[:space:]]*[].]/ { print; exit }
+  ' "$file")
+  [[ -n "$line" ]] || return 0
+  echo "[endor] WARNING: $file already sets '$line' - left untouched." >&2
+  echo "[endor]          Cargo does NOT use the firewall for this user. Remove those settings and run this again." >&2
+  _ENDOR_WARNED=1
+  return 1
 }

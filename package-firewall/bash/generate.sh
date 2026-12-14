@@ -359,7 +359,6 @@ emit_all_blocks() {
   emit_block_assignment "BUNDLE_BLOCK"        "$SHARED_BLOCKS_DIR/bundleconfig.txt"
   emit_block_assignment "GEMRC_BLOCK"         "$SHARED_BLOCKS_DIR/gemrc.txt"
   emit_block_assignment "CARGO_BLOCK"         "$SHARED_BLOCKS_DIR/cargoconfig.txt"
-  emit_block_assignment "CARGO_REGISTRY_BLOCK" "$SHARED_BLOCKS_DIR/cargoconfig_registry.txt"
   echo "# ─────────────────────────────────────────────────────────────────────────────"
   echo ""
 }
