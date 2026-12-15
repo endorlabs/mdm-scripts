@@ -55,6 +55,7 @@
 #   endor-maven.sh    — Maven:      Maven (settings.xml → ~/.m2/settings.xml)
 #   endor-nuget.sh    — .NET:       NuGet / dotnet (NuGet.Config → ~/.nuget/NuGet/NuGet.Config)
 #   endor-ruby.sh     — Ruby:       Bundler (mirror → ~/.bundle/config) · gem (source → ~/.gemrc)
+#   endor-cargo.sh    - Rust:       Cargo (source replacement in ~/.cargo/config.toml)
 #   endor-vscode.sh   — VS Code:    extension gallery firewall + update watcher
 #   endor-all.sh      — All of the above (single-script MDM deploy)
 #   endor-remove.sh   — Offboarding: strips Endor config from all files
@@ -253,6 +254,8 @@ NUGET_SOURCE_URL="${FQDN}/v1/namespaces/${ENDOR_NAMESPACE}/firewall/nuget/v3/ind
 GEM_MIRROR_URL="${FQDN}/v1/namespaces/${ENDOR_NAMESPACE}/firewall/gem/"
 # Bundler keys credentials by host name: upper-case, '.' → '__', '-' → '___', no port.
 BUNDLE_HOST_KEY=$(printf '%s' "${TRUSTED_HOST}" | tr '[:lower:]' '[:upper:]' | sed -e 's/-/___/g' -e 's/\./__/g')
+# Cargo takes the sparse protocol from the sparse+ prefix.
+CARGO_INDEX_URL="sparse+${FQDN}/v1/namespaces/${ENDOR_NAMESPACE}/firewall/cargo/"
 API_SECRET_B64=$(printf '%s' "${ENDOR_API_SECRET}" | base64 | tr -d '\n')
 # Unattributed. On the device, endor-vscode.sh puts the user attribution (endor_attr_label) into
 # the token; the macOS profile keeps this URL.
@@ -281,6 +284,7 @@ substitute() {
     -e "s|{{NUGET_SOURCE_URL}}|${NUGET_SOURCE_URL}|g" \
     -e "s|{{GEM_MIRROR_URL}}|${GEM_MIRROR_URL}|g" \
     -e "s|{{BUNDLE_HOST_KEY}}|${BUNDLE_HOST_KEY}|g" \
+    -e "s|{{CARGO_INDEX_URL}}|${CARGO_INDEX_URL}|g" \
     -e "s|{{VSCODE_SERVICE_URL}}|${VSCODE_SERVICE_URL}|g" \
     -e "s|{{VSCODE_ENABLE_PATCH}}|${VSCODE_ENABLE_PATCH}|g" \
     -e "s|{{VSCODE_ENABLE_POLICY}}|${VSCODE_ENABLE_POLICY}|g" \
@@ -354,6 +358,7 @@ emit_all_blocks() {
   emit_block_assignment "NUGET_SOURCEMAPPING_BLOCK" "$SHARED_BLOCKS_DIR/nugetconfig_sourcemapping.txt"
   emit_block_assignment "BUNDLE_BLOCK"        "$SHARED_BLOCKS_DIR/bundleconfig.txt"
   emit_block_assignment "GEMRC_BLOCK"         "$SHARED_BLOCKS_DIR/gemrc.txt"
+  emit_block_assignment "CARGO_BLOCK"         "$SHARED_BLOCKS_DIR/cargoconfig.txt"
   echo "# ─────────────────────────────────────────────────────────────────────────────"
   echo ""
 }
@@ -439,6 +444,8 @@ ENDOR_GO_PROXY_URL="https://$(endor_urlenc_b64 "$ENDOR_ATTR_USER"):$(endor_urlen
 ENDOR_BUNDLE_CREDS="$(endor_urlenc_b64 "$ENDOR_ATTR_USER"):$(endor_urlenc_b64 "$ENDOR_API_SECRET")"
 # gem: ~/.gemrc source url carries the credentials (gemrc cannot expand env vars).
 ENDOR_GEM_SOURCE_URL="https://$(endor_urlenc_b64 "$ENDOR_ATTR_USER"):$(endor_urlenc_b64 "$ENDOR_API_SECRET")@{{FQDN_HOST}}/v1/namespaces/{{NAMESPACE}}/firewall/gem/"
+# cargo: exported from env.sh as CARGO_REGISTRIES_ENDOR_TOKEN. Cargo sends the value as the Authorization header.
+ENDOR_CARGO_TOKEN="Basic ${ENDOR_AUTH_B64}"
 
 # No exports — every consumer is same-process template code inlined below.
 
@@ -580,6 +587,11 @@ build_script \
   "$OUT_DIR/endor-ruby.sh" \
   "Configures Ruby — Bundler (~/.bundle/config) and gem (~/.gemrc) — for Endor Package Firewall."
 
+build_script \
+  "$TMPL_DIR/cargo.sh" \
+  "$OUT_DIR/endor-cargo.sh" \
+  "Configures Rust / Cargo (~/.cargo/config.toml) for Endor Package Firewall."
+
 build_system_script \
   "$TMPL_DIR/vscode.sh" \
   "$OUT_DIR/endor-vscode.sh" \
@@ -635,7 +647,7 @@ build_vscode_disable_script policy "$OUT_DIR/endor-vscode-disable-policy.sh" \
 # ─── Generate combined all.sh ─────────────────────────────────────────────────
 {
   script_header "$OUT_DIR/endor-all.sh" \
-    "Configures all package managers for Endor Package Firewall. Covers: npm · pnpm · yarn classic · yarn 2+ · bun · pip · uv · poetry · go · maven · nuget · bundler · gem · vscode"
+    "Configures all package managers for Endor Package Firewall. Covers: npm · pnpm · yarn classic · yarn 2+ · bun · pip · uv · poetry · go · maven · nuget · bundler · gem · cargo · vscode"
   credentials_block
   echo ""
   emit_all_blocks
@@ -673,6 +685,11 @@ build_vscode_disable_script policy "$OUT_DIR/endor-vscode-disable-policy.sh" \
   echo "# Ruby / Bundler"
   echo "# ════════════════════════════════════════════════════════════════════════════"
   substitute < "$TMPL_DIR/ruby.sh"
+  echo ""
+  echo "# ════════════════════════════════════════════════════════════════════════════"
+  echo "# Rust / Cargo"
+  echo "# ════════════════════════════════════════════════════════════════════════════"
+  substitute < "$TMPL_DIR/cargo.sh"
   echo ""
   echo "# ════════════════════════════════════════════════════════════════════════════"
   echo "# VS Code extensions"
@@ -774,6 +791,7 @@ printf "   %-31s  %s\n" "endor-go.sh"     "go modules (GOPROXY)"
 printf "   %-31s  %s\n" "endor-maven.sh"  "maven (~/.m2/settings.xml)"
 printf "   %-31s  %s\n" "endor-nuget.sh"  "nuget / dotnet (~/.nuget/NuGet/NuGet.Config)"
 printf "   %-31s  %s\n" "endor-ruby.sh"   "bundler (~/.bundle/config) · gem (~/.gemrc)"
+printf "   %-31s  %s\n" "endor-cargo.sh"  "cargo (~/.cargo/config.toml)"
 printf "   %-31s  %s\n" "endor-vscode.sh" "VS Code extension gallery + update remediation"
 printf "   %-31s  %s\n" "endor-all.sh"    "all of the above (single-script deploy)"
 printf "   %-31s  %s\n" "endor-remove.sh" "offboarding — strips all Endor config"

@@ -29,6 +29,10 @@
 #     ~/.gemrc          (pre-install original restored from ~/.gemrc.endor-bak, or deleted if Endor created it)
 #     root's .gemrc     (same; only when running as root)
 #
+#   Rust / Cargo:
+#     ~/.cargo/config.toml  (Endor block removed. The token is in env.sh.)
+#     ~/.cargo/config       (same, the legacy file Cargo reads instead when it exists)
+#
 #   VS Code:
 #     Restores default gallery properties and removes update remediation. On macOS this
 #     swaps Microsoft's original app back in and deletes the per-device signing identity.
@@ -183,6 +187,17 @@ if [[ -n "$CONSOLE_USER" ]]; then
   echo "[endor-remove] ── Ruby / gem ──────────────────────────────────────────────────"
 
   remove_gemrc "$USER_HOME/.gemrc" "{{GEM_MIRROR_URL}}" "$CONSOLE_USER" "$USER_GROUP"
+
+  # ── Cargo config files ────────────────────────────────────────────────────────
+  echo ""
+  echo "[endor-remove] ── Rust / Cargo ────────────────────────────────────────────────"
+
+  for cargo_config in \
+    "$USER_HOME/.cargo/config.toml" \
+    "$USER_HOME/.cargo/config"; do
+    remove_block "$cargo_config" "$CONSOLE_USER" "$USER_GROUP"
+  done
+  unset cargo_config
 else
   echo "[endor-remove] WARNING: no user is logged in, so the configuration in the user's home folder was left." >&2
   echo "[endor-remove]   Run this again while the user is logged in to remove it." >&2

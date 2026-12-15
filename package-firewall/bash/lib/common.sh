@@ -48,6 +48,8 @@
 #   remove_gemrc            <file> <mirror_url> <owner> <group>
 #                                              — restores <file>.endor-bak, or deletes a file Endor created
 #   warn_if_gemrc_source_override <file>...   — warns on gem:/install: defaults carrying --source/-s/--clear-sources
+#   cargo_config_path       <cargo_home>       - the user config file Cargo reads: legacy config when present, else config.toml
+#   warn_if_cargo_table_conflict <file>        - warns and returns 1 when the file already sets a table the Cargo block adds
 
 # Sentinel markers — identical across all config files so re-runs and remove work reliably
 ENDOR_BLOCK_START="# ===== BEGIN ENDOR PACKAGE FIREWALL (managed — do not edit) ====="
@@ -1085,4 +1087,30 @@ warn_if_gemrc_source_override() {
       _ENDOR_WARNED=1
     fi
   done
+}
+
+# ── Cargo (~/.cargo/config.toml) helpers ──────────────────────────────────────
+
+# cargo_config_path <cargo_home>
+# Cargo reads <cargo_home>/config instead of config.toml when that legacy file exists.
+cargo_config_path() {
+  if [[ -f "$1/config" ]]; then printf '%s' "$1/config"; else printf '%s' "$1/config.toml"; fi
+}
+
+# warn_if_cargo_table_conflict <file>
+# Warns and returns 1 when <file> sets [registry], [source.crates-io] or [registries.endor] outside
+# the Endor block. TOML allows a table once, so appending the block would break every cargo command.
+warn_if_cargo_table_conflict() {
+  local file="$1" line
+  [[ -f "$file" ]] || return 0
+  line=$(awk -v start="$ENDOR_BLOCK_START" -v end="$ENDOR_BLOCK_END" '
+    index($0, start) { skip=1; next }
+    index($0, end)   { skip=0; next }
+    !skip && /^[[:space:]]*\[?[[:space:]]*(registry|source\.crates-io|registries\.endor)[[:space:]]*[].]/ { print; exit }
+  ' "$file")
+  [[ -n "$line" ]] || return 0
+  echo "[endor] WARNING: $file already sets '$line' - left untouched." >&2
+  echo "[endor]          Cargo does NOT use the firewall for this user. Remove those settings and run this again." >&2
+  _ENDOR_WARNED=1
+  return 1
 }

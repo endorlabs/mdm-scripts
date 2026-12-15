@@ -29,6 +29,7 @@ See each directory's README for generation and deployment instructions.
 | Java | Maven (via `~/.m2/settings.xml` mirror); Gradle when it reads `~/.m2` |
 | .NET | NuGet — dotnet CLI, NuGet CLI, Visual Studio, Rider, VS Code (via user-level `NuGet.Config`) |
 | Ruby | Bundler — `bundle install` / `add` / `update` (via a global `~/.bundle/config` mirror); `gem` CLI — `gem install` / `update` / `fetch` (via `~/.gemrc` sources); every Ruby version |
+| Rust | Cargo: `cargo build` / `fetch` / `add` / `update` / `install` (via crates.io source replacement in `~/.cargo/config.toml`); `cargo search` and `cargo publish` keep working (via `registry.default`); Cargo 1.74 or newer |
 | VS Code | Microsoft VS Code Stable extension gallery |
 
 ---
@@ -50,6 +51,7 @@ shared/blocks/
 ├── mavensettings_mirror.txt  ← ~/.m2/settings.xml <mirror> entry  (merged into <mirrors>)
 ├── bundleconfig.txt   ← ~/.bundle/config keys  (Bundler mirror; credentials come from env.sh / HKCU)
 ├── gemrc.txt          ← ~/.gemrc :sources: block  (gem)
+├── cargoconfig.txt    ← ~/.cargo/config.toml [registries.endor], [source.crates-io] and [registry] tables  (Cargo; the token comes from env.sh / HKCU)
 ├── nugetconfig_sources.txt        ← NuGet.Config <packageSources> items  (clear + Endor source)
 ├── nugetconfig_credentials.txt    ← NuGet.Config <packageSourceCredentials> item
 └── nugetconfig_sourcemapping.txt  ← NuGet.Config <packageSourceMapping> items  (only when the section exists)
@@ -71,6 +73,7 @@ Running either generator produces these scripts in `out/<namespace>/`:
 | `endor-maven.*` | Configure Maven only |
 | `endor-nuget.*` | Configure NuGet / .NET only |
 | `endor-ruby.*` | Configure Ruby — Bundler and gem — only |
+| `endor-cargo.*` | Configure Rust / Cargo only |
 | `endor-vscode.*` | Configure VS Code by the methods you enable: the `product.json` patch and/or the gallery policy (see [VS Code](#vs-code)) |
 | `endor-all.*` | Configure all package managers (single-script deploy) |
 | `endor-remove.*` | Strip all Endor configuration from a machine |
