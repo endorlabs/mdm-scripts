@@ -39,6 +39,8 @@
 #                                                  <path>.endor-bak, replaces :sources: with the Endor block
 #   Remove-Gemrc          <path> <mirrorurl> ... — restores <path>.endor-bak, or deletes a file Endor created
 #   Test-GemrcSourceOverride <paths>             — warns on gem:/install: defaults carrying --source/-s/--clear-sources
+#   Get-CargoConfigPath   <cargohome>            -- the user config file Cargo reads: legacy config when present, else config.toml
+#   Test-CargoTableConflict <path>               -- warns and returns $true when the file already sets a table the Cargo block adds
 
 # ╔══════════════════════════════════════════════════════════════════════╗
 # ║  SENTINEL CONTRACT — DO NOT CHANGE THESE STRINGS                    ║
@@ -1194,4 +1196,35 @@ function Test-GemrcSourceOverride {
             $script:EndorWarned = $true
         }
     }
+}
+
+# -- Cargo (%USERPROFILE%\.cargo\config.toml) helpers --
+
+# Get-CargoConfigPath <cargohome>
+# Cargo reads <cargohome>\config instead of config.toml when that legacy file exists.
+function Get-CargoConfigPath {
+    param([string]$CargoHome)
+    $legacy = Join-Path $CargoHome 'config'
+    if (Test-Path -LiteralPath $legacy -PathType Leaf) { return $legacy }
+    Join-Path $CargoHome 'config.toml'
+}
+
+# Test-CargoTableConflict <filepath>
+# Warns and returns $true when <file> sets [registry], [source.crates-io] or [registries.endor] outside
+# the Endor block. TOML allows a table once, so appending the block would break every cargo command.
+function Test-CargoTableConflict {
+    param([string]$FilePath)
+    if (-not (Test-Path -LiteralPath $FilePath)) { return $false }
+    $inBlock = $false
+    foreach ($line in @(Get-Content -LiteralPath $FilePath -Encoding UTF8)) {
+        if ($line -eq $ENDOR_BLOCK_START) { $inBlock = $true;  continue }
+        if ($line -eq $ENDOR_BLOCK_END)   { $inBlock = $false; continue }
+        if (-not $inBlock -and $line -cmatch '^\s*\[?\s*(registry|source\.crates-io|registries\.endor)\s*[\].]') {
+            Write-Warning "[endor] WARNING: $FilePath already sets '$($line.Trim())' -- left untouched."
+            Write-Warning '[endor]          Cargo does NOT use the firewall for this user. Remove those settings and run this again.'
+            $script:EndorWarned = $true
+            return $true
+        }
+    }
+    $false
 }

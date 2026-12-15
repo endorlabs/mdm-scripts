@@ -29,6 +29,10 @@
 #   Ruby / gem:
 #     %USERPROFILE%\.gemrc          (pre-install original restored from .gemrc.endor-bak, or deleted if Endor created it)
 #
+#   Rust / Cargo:
+#     %USERPROFILE%\.cargo\config.toml  (Endor block removed. The token is the HKCU env var.)
+#     %USERPROFILE%\.cargo\config       (same, the legacy file Cargo reads instead when it exists)
+#
 #   VS Code:
 #     Restores default gallery properties, removes update remediation, and removes
 #     Endor's ExtensionGalleryServiceUrl policy from HKLM\SOFTWARE\Policies\Microsoft\VSCode
@@ -38,6 +42,7 @@
 #   ENDOR_NPM_REGISTRY_URL, ENDOR_PYPI_URL, ENDOR_GO_PROXY_URL
 #   POETRY_HTTP_BASIC_ENDOR_FIREWALL_USERNAME/PASSWORD
 #   BUNDLE_<FIREWALL_HOST>
+#   CARGO_REGISTRIES_ENDOR_TOKEN
 #
 # Behaviour:
 #   - Files with no Endor block are skipped (nothing modified)
@@ -68,6 +73,7 @@ $_removeVars = @(
     'POETRY_HTTP_BASIC_ENDOR_FIREWALL_USERNAME'
     'POETRY_HTTP_BASIC_ENDOR_FIREWALL_PASSWORD'
     'BUNDLE_{{BUNDLE_HOST_KEY}}'
+    'CARGO_REGISTRIES_ENDOR_TOKEN'
 )
 
 foreach ($_name in $_removeVars) {
@@ -180,6 +186,15 @@ Write-Host ''
 Write-Host '[endor-remove] -- Ruby / gem -----------------------------------------------'
 
 Remove-Gemrc -FilePath (Join-Path $UserHome '.gemrc') -MirrorUrl '{{GEM_MIRROR_URL}}' -DryRun:$DryRun
+Write-Host ''
+
+# -- Cargo config files --
+Write-Host '[endor-remove] -- Rust / Cargo ---------------------------------------------'
+
+foreach ($_cargoConfig in @('.cargo\config.toml', '.cargo\config')) {
+    Invoke-RemoveBlock -FilePath (Join-Path $UserHome $_cargoConfig) -DryRun:$DryRun
+}
+Remove-Variable _cargoConfig
 Write-Host ''
 
 # >>> endor-vscode-remove
