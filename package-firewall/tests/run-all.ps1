@@ -5,6 +5,8 @@ $TestDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 & (Join-Path $TestDir 'test-vscode-policy.ps1')
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
+& (Join-Path $TestDir 'test-blocks.ps1')
+if ($LASTEXITCODE) { exit $LASTEXITCODE }
 & (Join-Path $TestDir 'test-nuget.ps1')
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 & (Join-Path $TestDir 'test-ruby.ps1')

@@ -347,6 +347,13 @@ if ($EndorWarned) {
 }
 '@
 
+# Write-GeneratedScript <path> <lines>
+# UTF-8 with a byte-order mark, so Windows PowerShell 5.1 reads the marker's em dash right.
+function Write-GeneratedScript {
+    param([string]$Path, [string[]]$Lines)
+    [System.IO.File]::WriteAllText($Path, ($Lines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($true))
+}
+
 # Build-Script <template> <outputpath> <description>
 function Build-Script {
     param([string]$Template, [string]$OutputPath, [string]$Description)
@@ -360,7 +367,7 @@ function Build-Script {
         (Invoke-Substitute (Get-Content $Template -Raw -Encoding UTF8)),
         $ScriptFooter
     )
-    Set-Content -Path $OutputPath -Value ($parts -join "`n") -Encoding UTF8
+    Write-GeneratedScript -Path $OutputPath -Lines $parts
 }
 
 # Build-SystemScript <template> <outputpath> <description>
@@ -372,7 +379,7 @@ function Build-SystemScript {
         (Invoke-Substitute (Get-Content $Template -Raw -Encoding UTF8)),
         $ScriptFooter
     )
-    Set-Content -Path $OutputPath -Value ($parts -join "`n") -Encoding UTF8
+    Write-GeneratedScript -Path $OutputPath -Lines $parts
 }
 
 # Build-RemoveScript <outputpath>
@@ -384,7 +391,7 @@ function Build-RemoveScript {
         (Get-ScriptHeader -ScriptName $name -Description 'Removes Endor Package Firewall configuration from all managed files and registry env vars.'),
         (Invoke-Substitute (Get-Content (Join-Path $TmplDir 'remove.ps1') -Raw -Encoding UTF8))
     )
-    Set-Content -Path $OutputPath -Value ($parts -join "`n") -Encoding UTF8
+    Write-GeneratedScript -Path $OutputPath -Lines $parts
 }
 
 # -- Generate per-ecosystem install scripts ------------------------------------
@@ -469,7 +476,7 @@ if (`$DryRun) {
         $closing,
         $ScriptFooter
     )
-    Set-Content -Path $OutputPath -Value ($parts -join "`n") -Encoding UTF8
+    Write-GeneratedScript -Path $OutputPath -Lines $parts
 }
 
 Build-VSCodeDisableScript 'patch' (Join-Path $OutDir 'endor-vscode-disable-patch.ps1') `
@@ -520,7 +527,7 @@ $_allParts = @(
     }),
     $ScriptFooter
 )
-Set-Content -Path (Join-Path $OutDir $_allName) -Value ($_allParts -join "`n") -Encoding UTF8
+Write-GeneratedScript -Path (Join-Path $OutDir $_allName) -Lines $_allParts
 Remove-Variable -Name _allName, _allParts
 
 # -- Summary -------------------------------------------------------------------
